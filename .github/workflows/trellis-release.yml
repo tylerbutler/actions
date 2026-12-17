@@ -77,7 +77,7 @@ on:
         type: string
         default: ''
       sbom_package:
-        description: Root Hex package to generate and attach a CycloneDX SBOM for; empty disables
+        description: Root Hex package to generate, verify, attest, and attach a CycloneDX SBOM for; empty disables
         type: string
         default: ''
       licence_audit_version:
@@ -103,28 +103,45 @@ on:
         value: ${{ jobs.release.outputs.preparation_eligible }}
       publication_state:
         description: none, untracked, pending, failed, or completed
-        value: ${{ jobs.release.outputs.publication_state }}
+        value: ${{ jobs.finalize.outputs.publication_state || jobs.release.outputs.publication_state }}
       complete:
-        value: ${{ jobs.release.outputs.complete }}
+        value: ${{ jobs.finalize.outputs.complete || jobs.release.outputs.complete }}
 
 concurrency:
   group: trellis-release-${{ github.repository }}
   queue: max
   cancel-in-progress: false
 
-permissions:
-  contents: write
-  pull-requests: read
-  statuses: write
+permissions: {}
 
 jobs:
   release:
     runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      actions: read
+      pull-requests: read
+      statuses: write
     outputs:
       release_sha: ${{ steps.select.outputs.release_sha }}
+      publish_sha: ${{ steps.select.outputs.publish_sha }}
+      record_sha: ${{ steps.select.outputs.record_sha }}
+      prepare: ${{ steps.select.outputs.prepare }}
       preparation_eligible: ${{ steps.select.outputs.preparation_eligible }}
-      publication_state: ${{ steps.publication.outputs.publication_state || steps.select.outputs.publication_state }}
-      complete: ${{ steps.publication.outputs.complete || steps.select.outputs.complete }}
+      publication_state: ${{ steps.select.outputs.publication_state }}
+      complete: ${{ steps.select.outputs.complete }}
+      qualification: ${{ steps.qualification.outcome }}
+      assembly: ${{ steps.assembly.outcome }}
+      publication: ${{ steps.publish.outcome }}
+      generate_sbom: ${{ steps.generate_sbom.outcome }}
+      hex_sbom: ${{ steps.hex_checksums.outcome }}
+      sbom_version: ${{ steps.sbom.outputs.version }}
+      sbom_path: ${{ steps.sbom.outputs.path }}
+      sbom_tag: ${{ steps.sbom.outputs.tag }}
+      sbom_asset: ${{ steps.sbom.outputs.asset }}
+      sbom_sha256: ${{ steps.hex_checksums.outputs.sbom_sha256 }}
+      hex_sha256: ${{ steps.hex_checksums.outputs.hex_sha256 }}
+      sbom_artifact: ${{ steps.sbom_artifact.outputs.artifact-id }}
     env:
       RELEASE_BASE: ${{ inputs.base }}
       RELEASE_BRANCH: ${{ inputs.release_branch }}
@@ -140,6 +157,7 @@ jobs:
           ERLANG_VERSION: ${{ inputs.erlang_version }}
           SBOM_PACKAGE: ${{ inputs.sbom_package }}
           LICENCE_AUDIT_VERSION: ${{ inputs.licence_audit_version }}
+          TRELLIS_VERSION: ${{ inputs.trellis_version }}
           EXPECTED_RELEASE_SHA: ${{ inputs.release_sha }}
         with:
           github-token: ${{ secrets.publication_token || github.token }}
@@ -167,6 +185,15 @@ jobs:
               throw new Error("Hex/mixed publication requires gleam_version and erlang_version.");
             }
             if (process.env.SBOM_PACKAGE) {
+              if (phase === "complete") {
+                throw new Error("SBOM attestation requires coordinator-owned all/publish, not custom completion.");
+              }
+              if (context.serverUrl !== "https://github.com" || process.env.TRELLIS_VERSION !== "1.9.0"
+                  || (["all", "publish"].includes(phase)
+                    && !["1.16.0", "1.17.0", "1.18.0", "1.18.1", "1.19.0", "1.19.1", "1.19.2"]
+                      .includes(process.env.GLEAM_VERSION))) {
+                throw new Error("SBOM attestation requires GitHub.com, Trellis 1.9.0 and a report-supported Gleam version.");
+              }
               if (mode === "git_only" || !/^[a-z][a-z0-9_]*$/.test(process.env.SBOM_PACKAGE)) {
                 throw new Error("sbom_package requires a root Hex package name and hex/mixed mode.");
               }
@@ -213,6 +240,10 @@ jobs:
                 throw new Error("Selected release_sha does not match the trusted merge.");
               }
               core.setOutput("release_sha", pr.merge_commit_sha);
+              if (process.env.SBOM_PACKAGE && ["all", "publish"].includes(phase)
+                  && context.sha !== pr.merge_commit_sha) {
+                throw new Error("Attestation source must be the approved release merge SHA.");
+              }
               const publicationState = await state(pr.merge_commit_sha);
               core.setOutput("publication_state", publicationState);
               if (publicationState === "completed") {
@@ -303,7 +334,6 @@ jobs:
         uses: actions/github-script@3a2844b7e9c422d3c10d287c895573f7108da1b3 # ratchet:actions/github-script@v9
         env:
           RELEASE_SHA: ${{ steps.select.outputs.publish_sha }}
-          PUBLICATION_TOKEN: ${{ secrets.publication_token || github.token }}
         with:
           github-token: ${{ secrets.publication_token || github.token }}
           script: |
@@ -314,12 +344,6 @@ jobs:
             const origin = (await exec.getExecOutput("git", ["remote", "get-url", "origin"])).stdout.trim();
             const expected = `${context.serverUrl}/${context.repo.owner}/${context.repo.repo}`;
             if (![expected, `${expected}.git`].includes(origin)) throw new Error("Unexpected checkout origin.");
-            const token = process.env.PUBLICATION_TOKEN;
-            if (!token || /\s/.test(token)) throw new Error("Publication requires a token without whitespace.");
-            const header = "AUTHORIZATION: basic " + Buffer.from(`x-access-token:${token}`).toString("base64");
-            core.setSecret(header);
-            core.setOutput("git_header", header);
-            core.setOutput("git_origin", origin);
             await github.rest.repos.createCommitStatus({
               ...context.repo, sha, context: "trellis/release", state: "pending",
               description: "Publication and tagging started",
@@ -541,9 +565,13 @@ jobs:
           python3 - <<'PY'
           import json, os, tomllib
           from pathlib import Path
+          if Path(os.environ["SBOM_PATH"]).stat().st_size > 16 * 1024 * 1024:
+              raise ValueError("SBOM exceeds read limit")
           document = json.loads(Path(os.environ["SBOM_PATH"]).read_text())
           manifest = tomllib.loads(Path("manifest.toml").read_text())
           project = tomllib.loads(Path("gleam.toml").read_text())
+          if Path("trellis.toml").exists() or project.get("tools", {}).get("trellis", {}).get("publish", {}).get("bundle"):
+              raise ValueError("Manifest adapters and source bundles require separate SBOM qualification")
           name, version = os.environ["SBOM_PACKAGE"], os.environ["SBOM_VERSION"]
           if project.get("name") != name or project.get("version") != version:
               raise ValueError("SBOM package does not match the approved manifest")
@@ -569,6 +597,7 @@ jobs:
                   raise ValueError("SBOM locked version or dependency scope mismatch")
           PY
           gleam export hex-tarball
+          test "$(wc -c < "build/${SBOM_PACKAGE}-${SBOM_VERSION}.tar")" -le 16777216
           tar -xOf "build/${SBOM_PACKAGE}-${SBOM_VERSION}.tar" contents.tar.gz |
             tar -xzOf - "$SBOM_PATH" | cmp "$SBOM_PATH" -
           test "$(git rev-parse HEAD)" = "$RELEASE_SHA"
@@ -584,42 +613,133 @@ jobs:
         working-directory: ${{ inputs.working_directory }}
         env:
           HEXPM_API_KEY: ${{ secrets.hex_api_key }}
+          SBOM_PACKAGE: ${{ inputs.sbom_package }}
         run: |
           if [[ -z "$HEXPM_API_KEY" ]]; then
             echo "::error::hex_api_key is required for publication"
             exit 1
           fi
-          trellis publish --all-untagged
-
-      - name: Verify published Hex SBOM
-        id: hex_sbom
-        if: steps.select.outputs.publish_sha != '' && inputs.sbom_package != ''
-        shell: bash
-        env:
-          SBOM_PACKAGE: ${{ inputs.sbom_package }}
-          SBOM_VERSION: ${{ steps.sbom.outputs.version }}
-          SBOM_PATH: ${{ steps.sbom.outputs.path }}
-          SBOM_SNAPSHOT: ${{ steps.generate_sbom.outputs.snapshot }}
-        run: |
-          directory=$(mktemp -d "$RUNNER_TEMP/hex-sbom.XXXXXX")
-          curl --fail --silent --show-error --location --retry 3 \
-            "https://repo.hex.pm/tarballs/${SBOM_PACKAGE}-${SBOM_VERSION}.tar" -o "$directory/package.tar"
-          tar -xOf "$directory/package.tar" contents.tar.gz |
-            tar -xzOf - "$SBOM_PATH" | cmp "$SBOM_SNAPSHOT" -
+          args=(publish --all-untagged)
+          if [[ -n "$SBOM_PACKAGE" ]]; then
+            directory=$(mktemp -d "$RUNNER_TEMP/trellis-report.XXXXXX")
+            args+=(--report "$directory/publish.json")
+            echo "report=$directory/publish.json" >> "$GITHUB_OUTPUT"
+          fi
+          trellis "${args[@]}"
 
       - name: Verify published Hex package checksums
         id: hex_checksums
-        if: ${{ false }}
-        uses: tylerbutler/actions/_common/verify-hex-package@182bbb5153dfc40e8ad8beeaf8b480b83a6ad2af # ratchet:tylerbutler/actions/_common/verify-hex-package@main
+        if: steps.select.outputs.publish_sha != '' && inputs.sbom_package != ''
+        uses: tylerbutler/actions/_common/verify-hex-package@413d0182fc6f408007f6e5379bc75a50e7a47810 # ratchet:tylerbutler/actions/_common/verify-hex-package@main
         env:
           SBOM_PACKAGE: ${{ inputs.sbom_package }}
           SBOM_VERSION: ${{ steps.sbom.outputs.version }}
           SBOM_PATH: ${{ steps.sbom.outputs.path }}
           SBOM_SNAPSHOT: ${{ steps.generate_sbom.outputs.snapshot }}
+          TRELLIS_REPORT: ${{ steps.publish.outputs.report }}
+
+      - name: Transfer original SBOM
+        id: sbom_artifact
+        if: steps.select.outputs.publish_sha != '' && inputs.sbom_package != ''
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # ratchet:actions/upload-artifact@v4
+        with:
+          name: trellis-sbom-${{ steps.select.outputs.publish_sha }}-${{ github.run_attempt }}
+          path: ${{ steps.generate_sbom.outputs.snapshot }}
+          if-no-files-found: error
+
+  attest:
+    needs: release
+    if: needs.release.outputs.publish_sha != '' && inputs.sbom_package != ''
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      actions: read
+      id-token: write
+      attestations: write
+    steps:
+      - name: Download original SBOM
+        uses: actions/download-artifact@018cc2cf5baa6db3ef3c5f8a56943fffe632ef53 # ratchet:actions/download-artifact@v6
+        with:
+          artifact-ids: ${{ needs.release.outputs.sbom_artifact }}
+          path: ${{ runner.temp }}/trellis-sbom
+          merge-multiple: true
+      - name: Verify attestation source
+        shell: bash
+        env:
+          RELEASE_SHA: ${{ needs.release.outputs.publish_sha }}
+        run: test "$GITHUB_SHA" = "$RELEASE_SHA"
+      - name: Reverify published Hex package
+        id: verified
+        uses: tylerbutler/actions/_common/verify-hex-package@413d0182fc6f408007f6e5379bc75a50e7a47810 # ratchet:tylerbutler/actions/_common/verify-hex-package@main
+        env:
+          SBOM_PACKAGE: ${{ inputs.sbom_package }}
+          SBOM_VERSION: ${{ needs.release.outputs.sbom_version }}
+          SBOM_PATH: ${{ needs.release.outputs.sbom_path }}
+          SBOM_SNAPSHOT: ${{ runner.temp }}/trellis-sbom/${{ needs.release.outputs.sbom_asset }}
+          EXPECTED_SBOM_SHA256: ${{ needs.release.outputs.sbom_sha256 }}
+          EXPECTED_HEX_SHA256: ${{ needs.release.outputs.hex_sha256 }}
+      - name: Attest verified Hex package
+        uses: actions/attest@1e69f48acb82d1966a394da916b4c1698aa569d6 # ratchet:actions/attest@v4.2.2
+        with:
+          subject-path: ${{ steps.verified.outputs.hex_path }}
+          sbom-path: ${{ runner.temp }}/trellis-sbom/${{ needs.release.outputs.sbom_asset }}
+          push-to-registry: false
+          create-storage-record: false
+
+  finalize:
+    needs: [release, attest]
+    if: always() && needs.release.outputs.record_sha != ''
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+      actions: read
+      statuses: write
+    outputs:
+      complete: ${{ steps.publication.outputs.complete }}
+      publication_state: ${{ steps.publication.outputs.publication_state }}
+    env:
+      RELEASE_MODE: ${{ inputs.release_mode }}
+      RELEASE_PHASE: ${{ inputs.phase }}
+    steps:
+      - name: Check out approved tag source
+        if: needs.release.result == 'success' && (inputs.sbom_package == '' || needs.attest.result == 'success') && needs.release.outputs.publish_sha != ''
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # ratchet:actions/checkout@v7
+        with:
+          ref: ${{ needs.release.outputs.publish_sha }}
+          fetch-depth: 0
+          token: ${{ secrets.publication_token || github.token }}
+          persist-credentials: false
+      - name: Install tag trellis
+        if: needs.release.result == 'success' && (inputs.sbom_package == '' || needs.attest.result == 'success') && needs.release.outputs.publish_sha != ''
+        uses: tylerbutler/actions/setup-trellis@9d2a7c45ab9c7e04a3ac35445f187840f126ac47 # ratchet:tylerbutler/actions/setup-trellis@main
+        with:
+          version: ${{ inputs.trellis_version }}
+      - name: Authenticate tag reconciliation
+        id: reserve
+        if: needs.release.result == 'success' && (inputs.sbom_package == '' || needs.attest.result == 'success') && needs.release.outputs.publish_sha != ''
+        uses: actions/github-script@3a2844b7e9c422d3c10d287c895573f7108da1b3 # ratchet:actions/github-script@v9
+        env:
+          RELEASE_SHA: ${{ needs.release.outputs.publish_sha }}
+          PUBLICATION_TOKEN: ${{ secrets.publication_token || github.token }}
+        with:
+          script: |
+            // script: tag-auth
+            const sha = (await exec.getExecOutput("git", ["rev-parse", "HEAD"])).stdout.trim();
+            if (sha !== process.env.RELEASE_SHA) throw new Error("Tag source changed.");
+            const origin = (await exec.getExecOutput("git", ["remote", "get-url", "origin"])).stdout.trim();
+            const expected = `${context.serverUrl}/${context.repo.owner}/${context.repo.repo}`;
+            if (![expected, `${expected}.git`].includes(origin)) throw new Error("Unexpected checkout origin.");
+            const token = process.env.PUBLICATION_TOKEN;
+            if (!token || /\s/.test(token)) throw new Error("Invalid publication token.");
+            const header = "AUTHORIZATION: basic " + Buffer.from(`x-access-token:${token}`).toString("base64");
+            core.setSecret(header);
+            core.setOutput("git_header", header);
+            core.setOutput("git_origin", origin);
+            // end-script
 
       - name: Tag approved release
         id: tag
-        if: steps.select.outputs.publish_sha != ''
+        if: steps.reserve.outcome == 'success'
         shell: bash
         working-directory: ${{ inputs.working_directory }}
         env:
@@ -638,17 +758,26 @@ jobs:
           fi
           trellis "${args[@]}"
 
+      - name: Download release SBOM
+        if: steps.tag.outcome == 'success' && inputs.sbom_package != ''
+        uses: actions/download-artifact@018cc2cf5baa6db3ef3c5f8a56943fffe632ef53 # ratchet:actions/download-artifact@v6
+        with:
+          artifact-ids: ${{ needs.release.outputs.sbom_artifact }}
+          path: ${{ runner.temp }}/trellis-sbom
+          merge-multiple: true
+
       - name: Reconcile GitHub Release SBOM
         id: release_sbom
-        if: steps.select.outputs.publish_sha != '' && inputs.sbom_package != ''
+        if: steps.tag.outcome == 'success' && inputs.sbom_package != ''
         shell: bash
         env:
           GH_TOKEN: ${{ secrets.publication_token || github.token }}
           GH_REPO: ${{ github.repository }}
-          RELEASE_SHA: ${{ steps.select.outputs.publish_sha }}
-          SBOM_TAG: ${{ steps.sbom.outputs.tag }}
-          SBOM_ASSET: ${{ steps.sbom.outputs.asset }}
-          SBOM_SNAPSHOT: ${{ steps.generate_sbom.outputs.snapshot }}
+          RELEASE_SHA: ${{ needs.release.outputs.publish_sha }}
+          SBOM_TAG: ${{ needs.release.outputs.sbom_tag }}
+          SBOM_ASSET: ${{ needs.release.outputs.sbom_asset }}
+          SBOM_SNAPSHOT: ${{ runner.temp }}/trellis-sbom/${{ needs.release.outputs.sbom_asset }}
+          SBOM_SHA256: ${{ needs.release.outputs.sbom_sha256 }}
           GIT_CONFIG_COUNT: '2'
           GIT_CONFIG_KEY_0: http.${{ steps.reserve.outputs.git_origin }}.extraheader
           GIT_CONFIG_VALUE_0: ''
@@ -656,6 +785,7 @@ jobs:
           GIT_CONFIG_VALUE_1: ${{ steps.reserve.outputs.git_header }}
         run: |
           test "$(git rev-parse HEAD)" = "$RELEASE_SHA"
+          echo "$SBOM_SHA256  $SBOM_SNAPSHOT" | sha256sum --check --strict -
           git fetch --no-tags origin "refs/tags/$SBOM_TAG"
           test "$(git rev-parse 'FETCH_HEAD^{commit}')" = "$RELEASE_SHA"
           directory=$(mktemp -d "$RUNNER_TEMP/release-sbom.XXXXXX")
@@ -675,18 +805,19 @@ jobs:
 
       - name: Record publication outcome
         id: publication
-        if: always() && steps.select.outputs.record_sha != ''
+        if: always()
         uses: actions/github-script@3a2844b7e9c422d3c10d287c895573f7108da1b3 # ratchet:actions/github-script@v9
         env:
-          RELEASE_SHA: ${{ steps.select.outputs.record_sha }}
+          RELEASE_SHA: ${{ needs.release.outputs.record_sha }}
           TAG_OUTCOME: ${{ inputs.phase == 'complete' && inputs.tagging_result || steps.tag.outcome }}
-          PUBLISH_OUTCOME: ${{ inputs.phase == 'complete' && inputs.publication_result || steps.publish.outcome }}
-          QUALIFICATION_OUTCOME: ${{ steps.qualification.outcome }}
+          PUBLISH_OUTCOME: ${{ inputs.phase == 'complete' && inputs.publication_result || needs.release.outputs.publication }}
+          QUALIFICATION_OUTCOME: ${{ needs.release.outputs.qualification }}
           PACKAGE_ARTIFACT: ${{ inputs.package_artifact }}
-          ASSEMBLY_OUTCOME: ${{ steps.assembly.outcome }}
+          ASSEMBLY_OUTCOME: ${{ needs.release.outputs.assembly }}
           SBOM_PACKAGE: ${{ inputs.sbom_package }}
-          GENERATE_SBOM_OUTCOME: ${{ steps.generate_sbom.outcome }}
-          HEX_SBOM_OUTCOME: ${{ steps.hex_sbom.outcome }}
+          GENERATE_SBOM_OUTCOME: ${{ needs.release.outputs.generate_sbom }}
+          HEX_SBOM_OUTCOME: ${{ needs.release.outputs.hex_sbom }}
+          ATTEST_OUTCOME: ${{ needs.attest.result }}
           RELEASE_SBOM_OUTCOME: ${{ steps.release_sbom.outcome }}
         with:
           github-token: ${{ secrets.publication_token || github.token }}
@@ -701,7 +832,8 @@ jobs:
               && (!process.env.PACKAGE_ARTIFACT || process.env.ASSEMBLY_OUTCOME === "success")
               && publicationComplete
               && (!process.env.SBOM_PACKAGE || [process.env.GENERATE_SBOM_OUTCOME,
-                process.env.HEX_SBOM_OUTCOME, process.env.RELEASE_SBOM_OUTCOME].every(o => o === "success"));
+                process.env.HEX_SBOM_OUTCOME, process.env.ATTEST_OUTCOME,
+                process.env.RELEASE_SBOM_OUTCOME].every(o => o === "success"));
             const outcomes = [
               ["Required qualification", process.env.QUALIFICATION_OUTCOME],
               ["Trellis publish", process.env.PUBLISH_OUTCOME],
@@ -711,6 +843,7 @@ jobs:
             if (process.env.SBOM_PACKAGE) outcomes.push(
               ["Package SBOM", process.env.GENERATE_SBOM_OUTCOME],
               ["Published Hex SBOM", process.env.HEX_SBOM_OUTCOME],
+              ["Hex package attestation", process.env.ATTEST_OUTCOME],
               ["Release SBOM", process.env.RELEASE_SBOM_OUTCOME],
             );
             for (const [name, outcome] of outcomes) {
@@ -724,13 +857,28 @@ jobs:
             });
             if (complete) core.setOutput("complete", "true");
             core.setOutput("publication_state", complete ? "completed" : "failed");
-            if (!complete && process.env.RELEASE_PHASE === "complete") {
+            if (!complete && (process.env.RELEASE_PHASE === "complete" || process.env.SBOM_PACKAGE)) {
               throw new Error("Required release work did not succeed; completion refused.");
             }
             // end-script
 
+  prepare:
+    needs: [release, finalize]
+    if: >-
+      always() && needs.release.result == 'success' &&
+      (needs.release.outputs.prepare == 'true' ||
+       (inputs.phase == 'all' && needs.finalize.result == 'success' && needs.finalize.outputs.complete == 'true'))
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+      pull-requests: read
+      statuses: write
+    env:
+      RELEASE_BASE: ${{ inputs.base }}
+      RELEASE_BRANCH: ${{ inputs.release_branch }}
+      WORKING_DIRECTORY: ${{ inputs.working_directory }}
+    steps:
       - name: Create preparation App token
-        if: steps.select.outputs.prepare == 'true' || (inputs.phase == 'all' && steps.publication.outputs.complete == 'true')
         id: app
         uses: actions/create-github-app-token@64ab729a6294000f5aa4a4bc0b73d1f32bc45510 # ratchet:actions/create-github-app-token@v3
         with:
@@ -740,7 +888,6 @@ jobs:
           repositories: ${{ github.event.repository.name }}
 
       - name: Check out current base
-        if: steps.select.outputs.prepare == 'true' || (inputs.phase == 'all' && steps.publication.outputs.complete == 'true')
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # ratchet:actions/checkout@v7
         with:
           ref: ${{ inputs.base }}
@@ -749,14 +896,12 @@ jobs:
           persist-credentials: false
 
       - name: Install preparation trellis
-        if: steps.select.outputs.prepare == 'true' || (inputs.phase == 'all' && steps.publication.outputs.complete == 'true')
         uses: tylerbutler/actions/setup-trellis@9d2a7c45ab9c7e04a3ac35445f187840f126ac47 # ratchet:tylerbutler/actions/setup-trellis@main
         with:
           version: ${{ inputs.trellis_version }}
 
       - name: Gate and reserve preparation
         id: gate
-        if: steps.select.outputs.prepare == 'true' || (inputs.phase == 'all' && steps.publication.outputs.complete == 'true')
         uses: actions/github-script@3a2844b7e9c422d3c10d287c895573f7108da1b3 # ratchet:actions/github-script@v9
         env:
           PREPARATION_TOKEN: ${{ steps.app.outputs.token }}

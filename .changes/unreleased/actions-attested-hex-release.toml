@@ -1,3 +1,3 @@
 package = "actions"
 kind = "Added"
-body = "Add a separate opt-in Hex release workflow using Trellis 1.9.0 matched reports, immutable recovery evidence, isolated SBOM signing, and verified release finalization while preserving legacy caller permissions."
+body = "Attest verified published Hex packages when trellis-release.yml has sbom_package set, using Trellis 1.9.0 reports and an isolated signer. Trellis owns publication retries; reruns may sign again. Callers must also grant actions: read, id-token: write, and attestations: write."

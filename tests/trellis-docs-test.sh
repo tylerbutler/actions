@@ -14,6 +14,13 @@ for required in ("#### Metadata and matrix: before", "**After:**",
                  "trellis exec --serial -- gleam check", "trellis run test",
                  "JSON arrays", "source bundles", "trellis/release_request"):
     assert required in new_docs, required
+for required in ("Reruns may sign again", "Trellis owns", "id-token: write",
+                 "attestations: write", "including callers without SBOMs",
+                 "no custom receipt chain"):
+    assert required in new_docs, required
+for obsolete in ("trellis-release-attested.yml", "actions_revision",
+                 "trellis_sbom_prototype", "_common/hex_release.py"):
+    assert obsolete not in new_docs, obsolete
 for action in ("read-gleam-workspace", "run-gleam-workspace", "gleam-publish"):
     text = Path(action, "action.yml").read_text()
     assert "Legacy" in text and "runs:" in text

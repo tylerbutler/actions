@@ -10,8 +10,11 @@ on:
 
 permissions:
   contents: write
+  actions: read
   pull-requests: read
   statuses: write
+  id-token: write
+  attestations: write
 
 jobs:
   release:

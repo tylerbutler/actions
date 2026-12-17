@@ -4,7 +4,6 @@ const os = require("node:os");
 const path = require("node:path");
 const {spawnSync} = require("node:child_process");
 const workflow = fs.readFileSync(".github/workflows/trellis-release.yml", "utf8");
-const attestedWorkflow = fs.readFileSync(".github/workflows/trellis-release-attested.yml", "utf8");
 const AsyncFunction = Object.getPrototypeOf(async function () {}).constructor;
 const SHA = "a".repeat(40);
 const OLD = "b".repeat(40);
@@ -17,20 +16,16 @@ const pr = (extra = {}) => ({
 async function run(name, options = {}) {
   const source = (options.workflow || workflow).match(new RegExp(`// script: ${name}\\n([\\s\\S]*?)// end-script`))[1];
   const outputs = {}, writes = [], commands = [], commandEnvs = [], secrets = [], summaries = [];
-  const context = {repo: {owner: "example", repo: "repo"}, eventName: options.event || "push",
-    ref: options.ref || "refs/heads/main", serverUrl: "https://github.com",
+  const context = {repo: {owner: "example", repo: "repo"}, sha: options.sourceSha || SHA, eventName: options.event || "push",
+    ref: options.ref || "refs/heads/main", serverUrl: options.serverUrl || "https://github.com",
     runId: 123, payload: {action: options.action || "closed", pull_request: options.eventPr || pr()}};
   const env = {RELEASE_BASE: "main", RELEASE_BRANCH: "release/pending", RELEASE_MODE: options.mode || "hex",
-    GLEAM_VERSION: "1.13.0", ERLANG_VERSION: "28", WORKING_DIRECTORY: ".", RELEASE_SHA: SHA,
+    GLEAM_VERSION: "1.19.2", ERLANG_VERSION: "28", TRELLIS_VERSION: "1.9.0", WORKING_DIRECTORY: ".", RELEASE_SHA: SHA,
     PREPARATION_TOKEN: "test-token", PUBLICATION_TOKEN: "publish-token",
     QUALIFICATION_OUTCOME: "success", REQUIRED_JOBS: "[]", QUALIFICATION_RESULTS: "{}",
     GITHUB_RUN_ATTEMPT: "2", GITHUB_WORKSPACE: process.cwd(),
     PRE: "", SET: "", BUMP: "", ...options.env};
   const rest = {
-    actions: {getWorkflowRun: async () => ({data: {referenced_workflows: [{
-      path: `tylerbutler/actions/.github/workflows/trellis-release-attested.yml@${options.pin || SHA}`,
-      sha: options.pin || SHA,
-    }]}})},
     git: {getRef: async () => ({data: {object: {sha: options.baseSha || SHA}}})},
     pulls: {get: async () => ({data: options.pr || pr()}), list: "pulls"},
     repos: {
@@ -221,7 +216,7 @@ for delta, label in [(0, "at"), (1, "over")]:
     command("python3", ["-c", `
 import pathlib, sys, tarfile
 sys.path.insert(0, ${JSON.stringify(path.resolve("_common"))})
-from hex_release import verify_archive
+from verify_hex_sbom import verify_archive
 root = pathlib.Path(".")
 positive = {"package.tar", "registry.tar", "package-at.tar", "unpacked-at.tar", "sbom-at.tar"}
 for package in root.glob("*.tar"):
@@ -287,6 +282,11 @@ if (name === "git") {
 } else if (name === "trellis") {
   if (args[0] === "publish") {
     if (!fs.existsSync(path.join(root, "published"))) fs.writeFileSync(path.join(root, "published"), "1");
+    if (args.includes("--report")) {
+      const digest = require("node:crypto").createHash("sha256").update(fs.readFileSync(path.join(root, "registry.tar"))).digest("hex");
+      fs.writeFileSync(args[args.indexOf("--report") + 1], JSON.stringify({schema:"trellis.publish/1",
+        packages:[{package:"shelf",version:"1.0.0",outcome:"matched",sha256:digest}]}));
+    }
   } else if (args[0] === "tag") {
     const found = cp.spawnSync(env.TEST_GIT, ["rev-parse","--verify","refs/tags/shelf-v1.0.0"], {stdio:"ignore"});
     if (found.status !== 0) cp.execFileSync(env.TEST_GIT, ["tag","shelf-v1.0.0"]);
@@ -356,6 +356,11 @@ if (name === "git") {
     execute("Generate and verify package SBOM", {TEST_MUTATE_LOCK: "true"}, 1);
     fs.writeFileSync(path.join(dir, "manifest.toml"), manifest);
     execute("Generate and verify package SBOM", {TEST_EXPORT: "wrong.tar"}, 1);
+    execute("Generate and verify package SBOM", {TEST_EXPORT: "package-over.tar"}, 1);
+    fs.writeFileSync(path.join(dir, "trellis.toml"), "");
+    const adapter = execute("Generate and verify package SBOM", {}, 1);
+    assert.match(adapter.stderr, /separate SBOM qualification/);
+    fs.unlinkSync(path.join(dir, "trellis.toml"));
     for (const bad of [
       {...document, specVersion: "1.5"},
       {...document, metadata: {component: {name: "other", version: "1.0.0"}}},
@@ -365,6 +370,9 @@ if (name === "git") {
       fs.writeFileSync(path.join(dir, "document.json"), JSON.stringify(bad));
       execute("Generate and verify package SBOM", {}, 1);
     }
+    fs.writeFileSync(path.join(dir, "document.json"), JSON.stringify(document).padEnd(16 * 1024 * 1024 + 1));
+    const oversized = execute("Generate and verify package SBOM", {}, 1);
+    assert.match(oversized.stderr, /SBOM exceeds read limit/);
     fs.writeFileSync(path.join(dir, "document.json"), JSON.stringify(document));
     execute("Generate and verify package SBOM");
     env.SBOM_SNAPSHOT = fs.readFileSync(output, "utf8").trim().split("\n").at(-1).slice("snapshot=".length);
@@ -400,6 +408,10 @@ if (name === "git") {
       return verified;
     };
     const verified = verify();
+    env.SBOM_SHA256 = verified.sbom_sha256;
+    verify({EXPECTED_HEX_SHA256: verified.hex_sha256, EXPECTED_SBOM_SHA256: verified.sbom_sha256});
+    for (const extra of [{EXPECTED_HEX_SHA256: ""}, {EXPECTED_HEX_SHA256: "0".repeat(64)},
+      {EXPECTED_SBOM_SHA256: ""}, {EXPECTED_SBOM_SHA256: "0".repeat(64)}]) verify(extra, 1);
     assert.notEqual(verified.hex_sha256, sha256(fs.readFileSync(path.join(dir, "package.tar"))));
     assert.deepEqual(fs.readFileSync(verified.hex_path), registryBytes);
     const headerFailures = [];
@@ -466,7 +478,7 @@ if (name === "git") {
     assert.equal(calls().length - beforeUnavailable, 3, "Unavailable metadata has three bounded reads");
     const checksumCalls = calls().slice(startChecksums);
     assert(checksumCalls.every(c => c.name === "curl" && c.secrets.length === 0),
-      "Dormant verification must only perform unauthenticated registry reads");
+      "Verification must only perform unauthenticated registry reads");
     for (const call of checksumCalls) {
       assert.equal(call.args[0], "--disable", "curl config must not override read-only bounded requests");
       for (const [option, value] of [["--connect-timeout", "10"], ["--max-time", "30"],
@@ -488,9 +500,16 @@ if (name === "git") {
       assert.equal(result.status, 0, result.stderr);
     };
     publishRun();
-    execute("Verify published Hex SBOM", {TEST_HEX: "wrong.tar"}, 1);
-    execute("Verify published Hex SBOM", {TEST_FAIL: "curl"}, 1);
-    execute("Verify published Hex SBOM");
+    const report = fs.readFileSync(output, "utf8").trim().split("\n")
+      .findLast(line => line.startsWith("report=")).slice("report=".length);
+    verify({TRELLIS_REPORT: report});
+    const nativeReport = JSON.parse(fs.readFileSync(report, "utf8"));
+    fs.writeFileSync(report, JSON.stringify({...nativeReport,
+      packages: [{...nativeReport.packages[0], sha256: "0".repeat(64)}]}));
+    verify({TRELLIS_REPORT: report}, 1);
+    fs.writeFileSync(report, JSON.stringify(nativeReport));
+    verify({TEST_HEX: "wrong.tar"}, 1);
+    verify({TEST_FAIL: "curl"}, 1);
     command(git, ["tag", "shelf-v1.0.0"]);
     const asset = path.join(assets, env.SBOM_ASSET);
     execute("Reconcile GitHub Release SBOM", {GH_TOKEN: "fake-publish", TEST_UPLOAD_FAIL: "true"}, 1);
@@ -499,7 +518,8 @@ if (name === "git") {
     publishRun();
     assert.equal(fs.readFileSync(path.join(dir, "published"), "utf8"), "1");
     execute("Generate and verify package SBOM");
-    execute("Verify published Hex SBOM");
+    verify();
+    verify({EXPECTED_HEX_SHA256: verified.hex_sha256, EXPECTED_SBOM_SHA256: verified.sbom_sha256});
     execute("Reconcile GitHub Release SBOM", {GH_TOKEN: "fake-publish"});
     assert.deepEqual(fs.readFileSync(asset), fs.readFileSync(env.SBOM_SNAPSHOT));
     const uploads = calls().filter(c => c.name === "gh" && c.args[1] === "upload").length;
@@ -675,45 +695,55 @@ exit "$TEST_EXIT"
 }
 
 async function tests() {
-  const contract = {ACTIONS_REVISION: SHA, TRELLIS_VERSION: "1.9.0", GLEAM_VERSION: "1.19.2",
-    SBOM_PACKAGE: "fixture", LICENCE_AUDIT_VERSION: "0.15.0"};
-  const preflight = options => run("attested-preflight", {workflow: attestedWorkflow,
-    ...options, env: {...contract, ...options?.env}});
-  await preflight();
-  for (const env of [{TRELLIS_VERSION: "1.8.2"}, {TRELLIS_VERSION: "1.10.0"},
-    {GLEAM_VERSION: "1.13.0"}, {SBOM_PACKAGE: "../fixture"}, {ACTIONS_REVISION: "main"},
-    {REQUIRED_JOBS: '["tests"]'}, {QUALIFICATION_RESULTS: "[]"}]) {
-    await assert.rejects(preflight({env}), /contract|qualification/);
-  }
-  await assert.rejects(preflight({pin: OLD}), /immutable called workflow/);
-  assert.equal((await preflight({event: "pull_request",
-    statuses: {[SHA]: [{context: "trellis/release", state: "pending"}]}})).outputs.prior_state, "pending");
-  await preflight({env: {REQUIRED_JOBS: '["tests"]', QUALIFICATION_RESULTS: '{"tests":{"result":"success"}}'}});
-  const jobNames = ["preflight", "select", "publish", "attest", "finalize"];
-  const jobResults = Object.fromEntries(jobNames.map(name => [name, {result: "success"}]));
-  const status = results => run("attested-status", {workflow: attestedWorkflow,
-    env: {RESULTS: JSON.stringify(results)}});
-  assert.equal((await status(jobResults)).outputs.complete, "true");
-  for (const job of jobNames) {
-    for (const outcome of ["failure", "skipped", "cancelled", undefined]) {
-      let observed;
-      await assert.rejects(run("attested-status", {workflow: attestedWorkflow,
-        env: {RESULTS: JSON.stringify({...jobResults, [job]: {result: outcome}})},
-        observe: value => observed = value}), /did not succeed/);
-      assert.equal(observed.outputs.complete, "false");
-      assert.equal(observed.writes[0].state, "failure");
-    }
-  }
-  const signer = attestedWorkflow.split("\n  attest:\n")[1].split("\n  finalize:")[0];
+  const signer = workflow.split("\n  attest:\n")[1].split("\n  finalize:")[0];
   assert(!signer.includes("secrets.") && !signer.includes("path: product") && !signer.includes("HEXPM_API_KEY"));
-  assert(signer.includes("repository: tylerbutler/actions") && signer.includes("ref: ${{ inputs.actions_revision }}"));
+  assert(!signer.includes("actions/checkout") && !signer.includes("trellis publish"));
   assert(signer.includes("id-token: write") && signer.includes("attestations: write")
     && !signer.includes("contents: write") && !signer.includes("artifact-metadata: write"));
-  const finalizer = attestedWorkflow.split("\n  finalize:\n")[1].split("\n  status:")[0];
-  assert(finalizer.includes("needs: [select, publish, attest]") && !finalizer.includes("always()"));
-  assert(attestedWorkflow.includes("always() && needs.select.outputs.release_sha != ''"));
-  assert(attestedWorkflow.includes("needs.status.outputs.complete == 'true'"));
-  assert(!attestedWorkflow.includes("phase: publish"), "Opt-in path must not enter the legacy publisher");
+  assert(signer.includes("artifact-ids: ${{ needs.release.outputs.sbom_artifact }}"));
+  assert(signer.includes("EXPECTED_SBOM_SHA256: ${{ needs.release.outputs.sbom_sha256 }}"));
+  assert(signer.includes("EXPECTED_HEX_SHA256: ${{ needs.release.outputs.hex_sha256 }}"));
+  assert(signer.includes('test "$GITHUB_SHA" = "$RELEASE_SHA"'));
+  assert(signer.includes("subject-path: ${{ steps.verified.outputs.hex_path }}"));
+  assert(signer.includes("push-to-registry: false") && signer.includes("create-storage-record: false"));
+  assert(!signer.includes("continue-on-error") && !signer.includes("gh attestation"), "Reruns sign without a recovery protocol");
+  const finalizer = workflow.split("\n  finalize:\n")[1].split("\n  prepare:")[0];
+  assert(finalizer.includes("needs: [release, attest]") && finalizer.includes("always()"));
+  const finalizeGate = step("Check out approved tag source").match(/if: (.*)/)[1];
+  const mayFinalize = new Function("needs", "inputs", `return ${finalizeGate}`);
+  for (const result of ["success", "failure", "skipped", "cancelled", ""]) {
+    const needs = {release: {result: "success", outputs: {publish_sha: SHA}}, attest: {result}};
+    assert.equal(mayFinalize(needs, {sbom_package: "shelf"}), result === "success");
+    assert(mayFinalize(needs, {sbom_package: ""}), "No-SBOM releases do not need an attestation");
+    needs.release.result = "failure";
+    assert(!mayFinalize(needs, {sbom_package: ""}));
+    assert(!mayFinalize(needs, {sbom_package: "shelf"}));
+  }
+  assert(workflow.includes("needs.finalize.outputs.complete == 'true'"));
+  const preparation = workflow.split("\n  prepare:\n")[1].match(/if: >-\n([\s\S]*?)    runs-on:/)[1];
+  const mayPrepare = new Function("needs", "inputs", "always", `return (${preparation})`);
+  for (const result of ["success", "failure", "skipped", "cancelled", ""]) {
+    const needs = {release: {result: "success", outputs: {}},
+      finalize: {result, outputs: {complete: "true"}}};
+    assert.equal(mayPrepare(needs, {phase: "all"}, () => true), result === "success");
+    needs.finalize.outputs.complete = "";
+    assert(!mayPrepare(needs, {phase: "all"}, () => true));
+    needs.release.outputs.prepare = "true";
+    assert(mayPrepare(needs, {phase: "prepare"}, () => true));
+    needs.release.result = "failure";
+    assert(!mayPrepare(needs, {phase: "prepare"}, () => true));
+  }
+  for (const env of [{TRELLIS_VERSION: "1.8.2"}, {TRELLIS_VERSION: "1.10.0"},
+    {GLEAM_VERSION: "1.13.0"}]) {
+    await assert.rejects(run("select", {env: {SBOM_PACKAGE: "shelf", LICENCE_AUDIT_VERSION: "0.15.0", ...env}}),
+      /report-supported Gleam/);
+  }
+  await assert.rejects(run("select", {event: "pull_request", sourceSha: OLD,
+    env: {SBOM_PACKAGE: "shelf", LICENCE_AUDIT_VERSION: "0.15.0"}}), /approved release merge SHA/);
+  await assert.rejects(run("select", {serverUrl: "https://enterprise.invalid",
+    env: {SBOM_PACKAGE: "shelf", LICENCE_AUDIT_VERSION: "0.15.0"}}), /requires GitHub.com/);
+  await assert.rejects(run("select", {env: {SBOM_PACKAGE: "shelf", RELEASE_PHASE: "complete",
+    EXPECTED_RELEASE_SHA: SHA}}), /coordinator-owned/);
   await qualifiedReleaseTests();
   for (const mode of ["hex", "mixed", "git_only"]) {
     const selected = await run("select", {event: "pull_request", mode});
@@ -786,13 +816,27 @@ async function tests() {
   await assert.rejects(run("sbom-select", {packageList, ciOutputs, tagPackages: {},
     env: {SBOM_PACKAGE: "shelf"}}), /resolver failed/);
   const sbomOutcomes = {SBOM_PACKAGE: "shelf", TAG_OUTCOME: "success", PUBLISH_OUTCOME: "success",
-    GENERATE_SBOM_OUTCOME: "success", HEX_SBOM_OUTCOME: "success", RELEASE_SBOM_OUTCOME: "success"};
+    GENERATE_SBOM_OUTCOME: "success", HEX_SBOM_OUTCOME: "success", ATTEST_OUTCOME: "success",
+    RELEASE_SBOM_OUTCOME: "success"};
   assert.equal((await run("publication-outcome", {env: sbomOutcomes})).outputs.complete, "true");
-  for (const key of ["GENERATE_SBOM_OUTCOME", "HEX_SBOM_OUTCOME", "RELEASE_SBOM_OUTCOME"]) {
+  for (const key of ["GENERATE_SBOM_OUTCOME", "HEX_SBOM_OUTCOME", "ATTEST_OUTCOME", "RELEASE_SBOM_OUTCOME"]) {
     for (const outcome of ["failure", "skipped", "cancelled", ""]) {
-      const failed = await run("publication-outcome", {env: {...sbomOutcomes, [key]: outcome}});
+      let failed;
+      await assert.rejects(run("publication-outcome", {env: {...sbomOutcomes, [key]: outcome},
+        observe: value => failed = value}), /completion refused/);
       assert.equal(failed.writes[0].state, "failure");
       assert(!failed.outputs.complete);
+    }
+    const successfulSbom = {...sbomOutcomes, QUALIFICATION_OUTCOME: "success",
+      PACKAGE_ARTIFACT: "native-package", ASSEMBLY_OUTCOME: "success"};
+    for (const key of ["QUALIFICATION_OUTCOME", "ASSEMBLY_OUTCOME", "PUBLISH_OUTCOME", "TAG_OUTCOME"]) {
+      for (const outcome of ["failure", "skipped", "cancelled", ""]) {
+        let failed;
+        await assert.rejects(run("publication-outcome", {env: {...successfulSbom, [key]: outcome},
+          observe: value => failed = value}), /completion refused/);
+        assert.equal(failed.writes[0].state, "failure");
+        assert(!failed.outputs.complete);
+      }
     }
   }
   await assert.rejects(run("select", {env: {GLEAM_VERSION: ""}}), /requires/);
@@ -822,13 +866,13 @@ async function tests() {
   assert(!completedOld.outputs.publish_sha);
   await assert.rejects(run("reserve-publication", {checkout: OLD}), /checkout changed/);
   assert.equal((await run("reserve-publication")).writes[0].state, "pending");
-  const reserved = await run("reserve-publication", {origin: "https://github.com/example/repo.git"});
+  const reserved = await run("tag-auth", {origin: "https://github.com/example/repo.git"});
   assert.equal(reserved.outputs.git_origin, "https://github.com/example/repo.git");
   assert.equal(reserved.outputs.git_header,
     "AUTHORIZATION: basic " + Buffer.from("x-access-token:publish-token").toString("base64"));
   assert(reserved.secrets.includes(reserved.outputs.git_header));
   for (const origin of ["https://github.com/example/repo", "https://github.com/example/repo.git"]) {
-    const auth = await run("reserve-publication", {origin});
+    const auth = await run("tag-auth", {origin});
     const env = {...process.env, GIT_CONFIG_COUNT: "2",
       GIT_CONFIG_KEY_0: `http.${auth.outputs.git_origin}.extraheader`, GIT_CONFIG_VALUE_0: "",
       GIT_CONFIG_KEY_1: `http.${auth.outputs.git_origin}.extraheader`,
@@ -842,10 +886,11 @@ async function tests() {
       {env, encoding: "utf8"});
     assert(!unrelated.stdout.includes(auth.outputs.git_header), "Authorization must not reach another repo");
   }
-  for (const name of ["reserve-publication", "prepare-gate"]) {
+  for (const name of ["reserve-publication", "tag-auth", "prepare-gate"]) {
     await assert.rejects(run(name, {closed: [], origin: "https://attacker.invalid/example/repo"}), /origin/);
   }
-  await assert.rejects(run("reserve-publication", {env: {PUBLICATION_TOKEN: "bad token"}}), /token/);
+  await assert.rejects(run("tag-auth", {checkout: OLD}), /Tag source changed/);
+  await assert.rejects(run("tag-auth", {env: {PUBLICATION_TOKEN: "bad token"}}), /token/);
   for (const mode of ["hex", "git_only", "mixed"]) {
     const failed = await run("publication-outcome", {mode, env: {TAG_OUTCOME: "failure", PUBLISH_OUTCOME: "success"}});
     assert.equal(failed.writes[0].state, "failure");
@@ -917,28 +962,26 @@ async function tests() {
   nativeShellTests();
   sbomShellTests();
   const checksumStep = step("Verify published Hex package checksums");
-  assert(checksumStep.includes("if: ${{ false }}"), "A2 must stay unconditionally disabled");
+  assert(checksumStep.includes("if: steps.select.outputs.publish_sha != '' && inputs.sbom_package != ''"));
   assert.match(checksumStep, /uses: tylerbutler\/actions\/_common\/verify-hex-package@[0-9a-f]{40}/);
   assert(!checksumStep.includes("run:"), "Checksum verification belongs in the external helper");
-  assert.equal((workflow.match(/^\s*permissions:/gm) || []).length, 1);
-  assert(workflow.includes("permissions:\n  contents: write\n  pull-requests: read\n  statuses: write\n"));
-  assert(!/^\s*(id-token|attestations|artifact-metadata):/m.test(workflow),
-    "Legacy workflow must not raise caller permission requirements");
-  await require("./trellis_sbom_prototype_test.js")();
+  assert.equal((workflow.match(/^\s*id-token: write/gm) || []).length, 1);
+  assert.equal((workflow.match(/^\s*attestations: write/gm) || []).length, 1);
   assert(!checksumStep.includes("secrets.") && !checksumStep.includes("steps.app.") &&
-    !checksumStep.includes("git_header"), "A2 must not receive release credentials");
+    !checksumStep.includes("git_header"), "Verification must not receive release credentials");
   await nativeTaggedRetryTests();
   await nativeSbomContractTests();
   for (const name of ["Select SBOM package and exact tag", "Install native licence_audit",
-    "Generate and verify package SBOM", "Verify published Hex SBOM", "Reconcile GitHub Release SBOM"]) {
+    "Generate and verify package SBOM", "Verify published Hex package checksums"]) {
     assert(step(name).includes("if: steps.select.outputs.publish_sha != '' && inputs.sbom_package != ''"));
     assert(!step(name).includes("always()"), "Failure must skip subsequent SBOM/release work");
   }
-  for (const name of ["Install native licence_audit", "Generate and verify package SBOM", "Verify published Hex SBOM"]) {
+  for (const name of ["Install native licence_audit", "Generate and verify package SBOM", "Verify published Hex package checksums"]) {
     assert(!step(name).includes("secrets.") && !step(name).includes("steps.app.") &&
       !step(name).includes("git_header"), "No publication or preparation secrets in SBOM tooling");
   }
-  const ordered = ["Generate and verify package SBOM", "Publish Hex members", "Verify published Hex SBOM",
+  const ordered = ["Generate and verify package SBOM", "Publish Hex members", "Verify published Hex package checksums",
+    "Attest verified Hex package",
     "Tag approved release", "Reconcile GitHub Release SBOM", "Record publication outcome"];
   for (let i = 1; i < ordered.length; i++) {
     assert(workflow.indexOf(`- name: ${ordered[i-1]}`) < workflow.indexOf(`- name: ${ordered[i]}`));
@@ -957,9 +1000,9 @@ async function tests() {
     assert(source.includes(`GIT_CONFIG_VALUE_1: \${{ steps.${authStep}.outputs.git_header }}`));
     assert(!source.includes("GITHUB_ENV") && !source.includes("git config"));
   }
-  assert.equal((workflow.match(/persist-credentials: false/g) || []).length, 2);
+  assert.equal((workflow.match(/persist-credentials: false/g) || []).length, 3);
   assert(!/uses: .*\/trellis-(release-pr|publish|tag)@/.test(workflow));
-  assert(step("Tag approved release").includes("if: steps.select.outputs.publish_sha != ''"));
+  assert(step("Tag approved release").includes("if: steps.reserve.outcome == 'success'"));
   assert(!step("Tag approved release").includes("always()"), "Failed publication must skip tags");
   assert(step("Publish Hex members").includes("inputs.release_mode != 'git_only'"));
   assert(step("Prepare release PR").includes("if: steps.gate.outputs.prepare == 'true'"));

@@ -216,6 +216,8 @@ follow the normal guarded reconciliation.
 Hex/mixed publication also requires pinned `gleam_version`, `erlang_version`,
 and `hex_api_key`. Git-only needs no Hex key or runtime installation.
 Optional SBOM inputs: `sbom_package` and `licence_audit_version`.
+Setting `sbom_package` requires verified package attestation; leave it empty
+for releases without SBOMs. See [Package SBOM](#package-sbom) for supported versions.
 Split-phase and native artifact inputs are described below.
 
 The coordinator invokes `trellis release pr --github-output`,
@@ -249,8 +251,11 @@ on:
         default: ''
 permissions:
   contents: write
+  actions: read
   pull-requests: read
   statuses: write
+  id-token: write
+  attestations: write
 jobs:
   release:
     uses: tylerbutler/actions/.github/workflows/trellis-release.yml@9d2a7c45ab9c7e04a3ac35445f187840f126ac47 # ratchet:tylerbutler/actions/.github/workflows/trellis-release.yml@main
@@ -311,8 +316,11 @@ For publication-free `git_only` custom pipelines, `complete` accepts an absent o
 completion, including in `git_only` mode. Hex/mixed mode requires `success`.
 
 All phases retain the repository-wide coordinator queue. Keep one coordinator
-trigger workflow per consumer. Permissions remain `contents: write`,
-`pull-requests: read`, and `statuses: write`.
+trigger workflow per consumer. Callers upgrading to this implementation must
+grant `contents: write`, `actions: read`, `pull-requests: read`, `statuses: write`,
+`id-token: write`, and `attestations: write`, including callers without SBOMs.
+GitHub checks the reusable workflow's permission ceiling even for skipped jobs.
+Only the isolated signer receives OIDC and attestation write permissions.
 App secrets are required only for preparation; Hex secrets only for publication.
 The optional `publication_token` replaces the workflow token for existing Git
 and lifecycle API operations. Artifact access uses the native action's same-run
@@ -392,17 +400,22 @@ phase keeps the existing unscoped tag command; it does not finalize package draf
 
 #### Package SBOM
 
-To include a CycloneDX 1.6 document in a root Hex package and its GitHub Release,
-add these inputs to the release job:
+To include and attest a CycloneDX 1.6 document in a root Hex package, add these
+inputs to the same `trellis-release.yml` call:
 
 ```yaml
 with:
+  trellis_version: '1.9.0'
+  gleam_version: '1.19.2'
   sbom_package: shelf
   licence_audit_version: '0.15.0'
 ```
 
-Use an exact Actions revision that includes these inputs. The example revision
-in the full workflow above predates SBOM support.
+Use a reviewed full Actions commit SHA containing this implementation and the
+caller permissions above. There is no separate attestation workflow or policy
+flag. Empty `sbom_package` skips SBOM generation, verification, transfer, and signing.
+Custom `phase: complete` cannot assert an SBOM release complete; use `all` or
+`publish` so the coordinator can require the signing job's actual result.
 
 Set `sbom_package` to the root Gleam package name in `working_directory`.
 This option supports one root package in `hex` or `mixed` mode. Trellis must
@@ -412,6 +425,8 @@ retain the existing release behavior.
 The coordinator selects configured current tags through `trellis ci outputs`
 and resolves them through `trellis ci tag-package --json`, including tags that
 already exist after a partial release.
+Manifest adapters and source bundles need separate SBOM qualification and fail
+before publication in this integration.
 
 The coordinator installs the checksum-verified native Linux licence_audit
 release specified by `licence_audit_version`. Use an exact stable or prerelease
@@ -429,202 +444,67 @@ dependencies and their transitive dependencies are required; dev-only
 dependencies are optional. It checks the exported Hex tarball for the same
 document bytes, then runs the existing Trellis publisher.
 
-After publication, the coordinator downloads the published Hex tarball and
-compares its document with the generated snapshot. It reconciles tags through
-Trellis, checks that the package's exact remote tag points to the approved SHA,
-and uses `gh release upload` to attach `<exact-tag>.cdx.json`. An existing asset
-must have the same bytes; a mismatch fails without overwrite.
+After a successful `trellis publish --all-untagged --report <fresh-path>`, the
+coordinator requires a `trellis.publish/1` outcome `matched` for the selected
+package/version. It downloads the public Hex tarball, checks its SHA-256 against
+both the native report and Hex metadata, requires docs availability, and compares
+its embedded SBOM with the generated snapshot.
 
-Generation, Hex byte verification, and release attachment must succeed before
-the coordinator marks the release complete or prepares the next release PR.
-Recover a failed run at its approved merge SHA. Trellis skips versions already
-on Hex and reconciles existing tags; the asset step accepts an identical asset
-without another upload. A mismatch with an existing Hex document or release
-asset requires investigation rather than replacement.
-
-##### Opt-in published-package attestation
-
-Use the separate reusable workflow
-`tylerbutler/actions/.github/workflows/trellis-release-attested.yml` for an
-attested root Hex package. Pin its `uses` reference to a full commit SHA that
-contains this workflow and pass that identical SHA as `actions_revision`.
-The workflow checks GitHub's `referenced_workflows` metadata and checks out
-its trusted implementation at that revision. Mutable refs fail before selection.
-Existing `trellis-release.yml` callers retain their permission requirements.
-
-The opt-in entry point supports one releasable root Gleam package, one exact
-tag, a committed `manifest.toml`, and no source bundles or manifest adapters.
-Required inputs are `actions_revision`, `sbom_package`, `licence_audit_version`
-(an exact native release, such as `0.15.0`), `gleam_version`, and `erlang_version`.
-Ignore `priv/<package>.cdx.json` in the product checkout. Trellis must be exactly
-`1.9.0`; its report supports Gleam `1.16.0`, `1.17.0`, `1.18.0`, `1.18.1`,
-`1.19.0`, `1.19.1`, and `1.19.2`. Other versions fail before package writes.
-`base` and `release_branch` default to `main` and `release/pending`.
-
-Call it on the configured base's pushes and merged release-PR events, using
-the same trusted-merge selection and stable preparation rules as the legacy
-coordinator. This entry point does not expose manual candidate/promotion inputs.
-Pass `required_jobs` as a JSON array of prerequisite job IDs and
-`qualification_results` as `toJSON(needs)`; a required outcome other than
-`success` stops preflight. Pass `hex_api_key`, `app_id`, and `app_private_key`
-as workflow secrets, plus `publication_token` if needed for Git/Release writes.
-
-The opt-in caller must grant this permission ceiling:
-
-```yaml
-permissions:
-  contents: write
-  actions: read
-  pull-requests: read
-  statuses: write
-  id-token: write
-  attestations: write
-
-jobs:
-  release:
-    uses: tylerbutler/actions/.github/workflows/trellis-release-attested.yml@0e0c858a543b5e91a44200d117a173bef89857aa # ratchet:tylerbutler/actions/.github/workflows/trellis-release-attested.yml@main
-    with:
-      actions_revision: 0e0c858a543b5e91a44200d117a173bef89857aa
-      sbom_package: my_package
-      licence_audit_version: '0.15.0'
-      gleam_version: '1.19.2'
-      erlang_version: '28'
-    secrets:
-      hex_api_key: ${{ secrets.HEXPM_API_KEY }}
-      app_id: ${{ secrets.RELEASE_APP_ID }}
-      app_private_key: ${{ secrets.RELEASE_APP_PRIVATE_KEY }}
-```
-
-The example pins the implementation commit; review and qualify it before
-adoption. Keep `actions_revision` synchronized when updating the workflow pin.
-
-The publisher has read-only GitHub permissions, no OIDC token, and a Hex key
-only in its native publication step. It generates and validates the SBOM without
-publication secrets and retains the original before recording publication intent.
-It invokes `trellis publish --package <name> --report <fresh-path>` once, then
-requires exit zero and one exact `trellis.publish/1` package outcome `matched`.
-The retained receipt binds the native digest to this repository, approved merge,
-caller/signer revisions, original run, and immutable predecessor artifact IDs.
+For SBOM publication, Trellis must be exactly `1.9.0`; its report supports Gleam
+`1.16.0`, `1.17.0`, `1.18.0`, `1.18.1`, `1.19.0`, `1.19.1`, and `1.19.2`.
+Other versions fail before package writes. Releases without SBOMs retain their
+existing tool-version, mode, phased qualification, and manual preparation contracts.
 
 Trellis 1.9.0's `matched` proves matching public package content and correlated
 package/docs evidence, **not exclusive publication authorship**. It permits
 bounded retries after confirmed non-writes and docs-only recovery under its
-own rules. The wrapper does not retry the native command. `skipped`, `staged`,
-`blocked`, `failed`, `unknown`, a missing report, or a nonzero exit stops signing
-and requires reconciliation of the original run. See
+own rules. The workflow does not retry the native command. `skipped`, `staged`,
+`blocked`, `failed`, `unknown`, a missing report, or a nonzero exit stops signing.
+Follow the native diagnostic/report before retrying an ambiguous failure. See
 [tylerbutler/trellis#229](https://github.com/tylerbutler/trellis/pull/229).
 Concurrent identical uploads or later registry replacements cannot be excluded.
 
-The signer checks out only the pinned Actions implementation. It receives no
-product checkout, Hex key, preparation App credentials, or publication token.
-It validates immutable artifact ZIP digests and run/repository/head identities,
-downloads Hex again, checks metadata/docs/native/outer checksums, and compares
-the embedded SBOM with the retained original bytes. It uses pinned
-`actions/attest` with the downloaded tarball as subject, the original SBOM as
-predicate, and OCI upload/storage records disabled. `gh attestation verify`
-must verify the signature, exact signer digest, approved source and branch,
-repository IDs, caller workflow/revision, original run/attempt, subject digest,
-and CycloneDX predicate. An SBOM-file attestation or CI provenance cannot pass.
+The isolated signer has no product checkout, Hex key, preparation App
+credentials, or publication token. Standard `actions/upload-artifact` and
+`actions/download-artifact` transfer only the original SBOM, by artifact ID.
+The signer checks its digest, downloads Hex again, and rechecks the package digest
+and embedded SBOM against the publisher's verified outputs. Signing requires
+`GITHUB_SHA` to equal the approved merge, so GitHub's OIDC source identity names
+that commit. Pinned `actions/attest` signs the downloaded tarball with the original
+SBOM predicate; OCI publishing and storage records are disabled.
 
-Only the finalizer can reconcile tags and release assets. It rechecks Hex and
-the signed evidence, rejects an existing exact tag at a different commit before
-tag writes, calls Trellis's tag reconciler, and accepts an existing
-`<exact-tag>.cdx.json` asset only when its bytes match. Completion and preparation
-of the next release require every publication, signing, finalization, and
-receipt acknowledgment job to succeed. Failed, skipped, canceled, or absent
-required jobs cannot produce a successful release status.
+The finalizer runs native tag reconciliation only after successful publication
+and, when requested, signing. It verifies the transferred SBOM digest, checks
+the exact remote tag against the approved merge, and attaches
+`<exact-tag>.cdx.json`. Existing assets must match; it never overwrites a conflict.
+Failed, skipped, canceled, or missing signing blocks SBOM release completion and
+preparation of the next PR. Non-SBOM releases skip signing and finalize normally.
 
-Recover by rerunning the **original merge run**, not a new dispatch or merge
-run. Original, intent, matched, signed, and completion artifacts have 90-day
-retention. The wrapper validates each ZIP's digest, file inventory, run source,
-and immutable predecessor IDs. Missing/expired artifacts, digest or source
-changes, conflicting tags/assets, and an intent without a persisted matched
-receipt stop recovery. If no intent remains, prior-attempt job history must
-show no native publication step. A missing original on any rerun also stops.
-A new run cannot replace an existing `trellis/release` reservation without
-its original evidence. Do not clear that reservation to bypass reconciliation.
+Rerun the failed merge run at its approved SHA. **Reruns may sign again.**
+Each signing attempt repeats verification; duplicate valid attestations are
+acceptable. Trellis owns already-published content checks, publication retries,
+and tag reconciliation. The workflow has no custom receipt chain, attestation
+lookup, job-history protocol, or exactly-once publication/signing guarantee.
+Use “Re-run all jobs” when a transfer artifact has expired or is missing; a full
+retry regenerates the SBOM and lets Trellis reconcile against Hex. A different
+SBOM, package, tag, or release asset still requires investigation.
 
-After persisted publication evidence, recovery reuses a verified original-run
-attestation and does not publish again. An invisible attestation after a
-started signing step requires manual reconciliation; neither a GitHub 404 nor
-an empty attestation listing alone authorizes another signing attempt.
-Repeated completed recovery rechecks the registry, signature, tag, and asset
-without another native publisher invocation or another signature.
+Archive limits are inclusive: 1 MiB Hex metadata/native report, 16 MiB SBOM and
+Hex tarball, and 128 MiB fully decompressed contents. The helper does not extract
+tar files into the checkout. Each registry object has at most three reads,
+two seconds between reads, a ten-second connection timeout, and a thirty-second
+request timeout. Registry requests require HTTPS and do not follow redirects.
+The standard artifact actions handle cross-job transfers.
 
-Archive limits remain inclusive: 1 MiB Hex metadata/native report/receipt,
-16 MiB SBOM and Hex tarball, 128 MiB fully decompressed contents, and 64 MiB
-compressed/expanded artifact ZIP. The implementation never extracts tar files
-into the checkout. Remote transfers have at most three attempts, two seconds
-between attempts, a ten-second connection timeout, and a thirty-second total
-request timeout. Docs readiness has three metadata rounds, so transfer retries
-can produce up to nine metadata requests per verification. Artifact redirects
-must use HTTPS and do not receive the GitHub Authorization header cross-origin.
+The SHA-pinned internal `_common/verify-hex-package` action runs the single
+`_common/verify_hex_sbom.py` helper in both publisher and signer. It performs only
+bounded, unauthenticated registry reads and in-memory archive inspection.
+The custom recovery framework, dormant verifier gate, separate public workflow,
+and historical state-machine prototype have been removed.
 
-Retire or wait for the incumbent publisher before switching a caller. The
-opt-in workflow uses a separate repository-wide concurrency group so its nested
-legacy selection/preparation calls do not deadlock. Do not run both publication
-entry points for the same release. Local tests exercise the real production
-helper and extracted workflow guards with controlled transports; they do not
-establish hosted OIDC issuance, permission-ceiling compatibility, or a successful
-live release. Consumer adoption and hosted qualification remain separate steps.
-
-##### Historical verifier and offline prototype
-
-`trellis-release.yml` retains its existing SBOM generation, package checks,
-attachments, release behavior, and permission requirements. Use the separate
-opt-in workflow above for published-package attestation.
-
-The dormant `Verify published Hex package checksums` step remains gated by
-literal `false` and calls the SHA-pinned internal `_common/verify-hex-package`
-composite action. Its Python helper reuses the production archive parser.
-The shell harness exercises that action with offline metadata and nested tar
-fixtures. It hashes the exact registry download,
-not the CI export; verifies Hex identity, docs, checksum, and original SBOM bytes;
-and rejects ambiguous, nonregular, oversized, or truncated archive contents.
-Its inclusive caps are 1 MiB metadata, 16 MiB package and original/embedded SBOM,
-and 128 MiB fully decompressed contents. Reads have three attempts per object,
-two seconds between attempts, a ten-second connection timeout, and a thirty-second
-total request timeout. No files are extracted into the checkout.
-
-`tests/fixtures/trellis_sbom_prototype.js` is a **fixture-only state machine**,
-not reusable workflow implementation. `tests/trellis_sbom_prototype_test.js`
-uses in-memory fake registry, artifact, publisher, and signing adapters. Its
-provisional native envelope binds package/version/outcome to repository, merge,
-run, and an invocation nonce, with confirmed acceptance and docs evidence.
-Missing, skipped, no-op, or unknown outcomes cannot authorize signing or another
-native attempt. Recovery before a first write additionally assumes trustworthy
-negative job-history evidence (`writerNeverStarted`), not a missing receipt or
-an absent registry version. These assumptions belong to the historical prototype;
-the separate production helper uses GitHub's original-run job history and
-Trellis's released content-match contract instead.
-
-The simulation retains original JSON bytes, immutable artifact IDs, file-set
-digests, original-run identity, approved caller/coordinator/signer revisions,
-and chained intent/publication/registry/attestation/completion receipts. Its
-file-set digest is **not** GitHub's artifact ZIP digest. It models interruption
-and repeated recovery, signature/source/subject/predicate rejection, artifact
-loss, conflicting tags, and asset reconciliation without overwrite. Existing
-manifest/lock/scopes/export qualification remains in the live workflow; the
-simulation assumes that prerequisite rather than replacing it.
-
-The signer design is a non-live JavaScript fixture: no product checkout or
-registry/App credentials, only digest-checked evidence and original SBOM bytes.
-It models `actions/attest` at
-`1e69f48acb82d1966a394da916b4c1698aa569d6`, explicit Hex subject and original
-SBOM paths, and no OCI upload/storage record. A simulated verified CycloneDX
-statement must match the Hex digest, original JSON predicate, signer revision,
-repository, caller/coordinator revisions, and approved merge. CI provenance
-or an attestation of the SBOM file itself is insufficient. **The fake verifier
-does not verify real signatures or establish a real cross-job isolation boundary.**
-No elevated-permission job has been added to the legacy reusable workflow.
-
-The prototype still reflects the earlier proposed ownership contract in
-[tylerbutler/trellis#228](https://github.com/tylerbutler/trellis/issues/228).
-It has not been converted to the released content-match semantics.
-`_common/hex_release.py` and `trellis-release-attested.yml` implement that
-separate production path. Their tests exercise actual receipt/ZIP parsing and
-verification policy with mocked transports, rather than treating the prototype's
-fake signer as cryptographic evidence. Neither suite claims hosted qualification.
+Local tests exercise the real helper and extracted workflow gates with controlled
+transports. They do not establish hosted OIDC issuance, reusable-caller permission
+ceilings, or a successful live release. Qualify those before consumer rollout.
 
 The App needs Contents, Pull requests, and Commit statuses read/write on this
 repository. Preparation uses its installation token to trigger ordinary CI.
