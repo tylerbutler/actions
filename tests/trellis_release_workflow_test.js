@@ -120,22 +120,88 @@ function sbomShellTests() {
     fs.writeFileSync(path.join(dir, "document.json"), JSON.stringify(document));
     // Real nested Hex archives exercise byte comparison rather than mocking tar/cmp.
     command("python3", ["-c", `
-import io, pathlib, tarfile
+import gzip, io, pathlib, tarfile
 root = pathlib.Path(".")
 data = (root / "document.json").read_bytes()
-def archive(data, output):
+def archive(data, output, stamp=0):
     inner = io.BytesIO()
     with tarfile.open(fileobj=inner, mode="w:gz") as contents:
-        entry = tarfile.TarInfo("priv/shelf.cdx.json")
-        entry.size = len(data)
-        contents.addfile(entry, io.BytesIO(data))
+        entries = [("priv/shelf.cdx.json", data), ("src/shelf.gleam", b"pub fn main() { Nil }")]
+        for name, value in reversed(entries) if stamp else entries:
+            entry = tarfile.TarInfo(name)
+            entry.size = len(value)
+            entry.mtime = stamp
+            contents.addfile(entry, io.BytesIO(value))
     payload = inner.getvalue()
     with tarfile.open(output, mode="w") as package:
-        entry = tarfile.TarInfo("contents.tar.gz")
-        entry.size = len(payload)
-        package.addfile(entry, io.BytesIO(payload))
+        entries = [("VERSION", b"3"), ("contents.tar.gz", payload)]
+        for name, value in reversed(entries) if stamp else entries:
+            entry = tarfile.TarInfo(name)
+            entry.size = len(value)
+            entry.mtime = stamp
+            package.addfile(entry, io.BytesIO(value))
 archive(data, "package.tar")
+archive(data, "registry.tar", 123456)
 archive(b"mismatched", "wrong.tar")
+
+# Explicit tar blocks allow exact limit boundaries (including post-end padding).
+def tar(entries):
+    result = io.BytesIO()
+    for name, payload, kind in entries:
+        entry = tarfile.TarInfo(name)
+        entry.type = kind
+        entry.size = len(payload) if kind == tarfile.REGTYPE else 0
+        entry.linkname = "priv/shelf.cdx.json" if kind in (tarfile.SYMTYPE, tarfile.LNKTYPE) else ""
+        result.write(entry.tobuf(format=tarfile.USTAR_FORMAT))
+        if kind == tarfile.REGTYPE:
+            result.write(payload)
+            result.write(b"\\0" * (-len(payload) % 512))
+    result.write(b"\\0" * 1024)
+    return result.getvalue()
+
+sbom = ("priv/shelf.cdx.json", data, tarfile.REGTYPE)
+def nested(label, entries=None, outer=None, expanded=None, compressed=None):
+    inner = tar(entries if entries is not None else [sbom])
+    if expanded is not None:
+        inner += b"\\0" * (expanded - len(inner))
+    payload = compressed if compressed is not None else gzip.compress(inner, mtime=0)
+    content = ("contents.tar.gz", payload, tarfile.REGTYPE)
+    (root / f"{label}.tar").write_bytes(tar(outer(content) if outer else [content]))
+
+nested("missing-sbom", [])
+nested("changed-sbom", [(sbom[0], data + b" ", tarfile.REGTYPE)])
+nested("duplicate-sbom", [sbom, sbom])
+nested("alias-sbom", [sbom, ("./priv/shelf.cdx.json", data, tarfile.REGTYPE)])
+nested("parent-alias", [sbom, ("priv/../priv/shelf.cdx.json", data, tarfile.REGTYPE)])
+nested("absolute-path", [("/priv/shelf.cdx.json", data, tarfile.REGTYPE)])
+nested("duplicate-other", [sbom, ("other", b"x", tarfile.REGTYPE), ("other", b"y", tarfile.REGTYPE)])
+nested("duplicate-contents", outer=lambda c: [c, c])
+nested("alias-contents", outer=lambda c: [c, ("./contents.tar.gz", c[1], tarfile.REGTYPE)])
+nested("missing-contents", outer=lambda c: [])
+for label, kind in [("symlink", tarfile.SYMTYPE), ("hardlink", tarfile.LNKTYPE),
+                    ("directory", tarfile.DIRTYPE), ("fifo", tarfile.FIFOTYPE),
+                    ("device", tarfile.CHRTYPE)]:
+    nested(label, [sbom, ("other", b"", kind)])
+    nested(f"outer-{label}", outer=lambda c, kind=kind: [c, ("other", b"", kind)])
+nested("truncated-gzip", compressed=gzip.compress(tar([sbom]), mtime=0)[:-5])
+corrupt = bytearray(gzip.compress(tar([sbom]), mtime=0))
+corrupt[-8] ^= 1
+nested("bad-gzip-crc", compressed=bytes(corrupt))
+nested("not-gzip", compressed=b"not gzip")
+nested("trailing-inner", compressed=gzip.compress(tar([sbom]) + tar([sbom]), mtime=0))
+nested("truncated-member", compressed=gzip.compress(tar([sbom])[:520], mtime=0))
+(root / "malformed-tar.tar").write_bytes(b"not a tar")
+(root / "trailing-outer.tar").write_bytes((root / "registry.tar").read_bytes() + b"unexpected")
+for delta, label in [(0, "at"), (1, "over")]:
+    size = 16 * 1024 * 1024 + delta
+    snapshot = data + b" " * (size - len(data))
+    (root / f"snapshot-{label}.json").write_bytes(snapshot)
+    nested(f"sbom-{label}", [(sbom[0], snapshot, tarfile.REGTYPE)])
+    nested(f"unpacked-{label}", expanded=128 * 1024 * 1024 + delta)
+    package = root / f"package-{label}.tar"
+    package.write_bytes((root / "registry.tar").read_bytes())
+    with package.open("ab") as output:
+        output.truncate(size)
 `]);
     const nativeDir = path.join(dir, "licence_audit-v0.15.0-x86_64-linux-glibc");
     fs.mkdirSync(nativeDir);
@@ -169,7 +235,24 @@ if (name === "git") {
   if (env.TEST_CHANGE_HEAD) cp.execFileSync(env.TEST_GIT, ["checkout", "--detach", env.TEST_CHANGE_HEAD]);
 } else if (name === "curl") {
   const url = args.find(arg => arg.startsWith("https://")), target = args[args.indexOf("-o")+1];
-  if (url.startsWith("https://repo.hex.pm/")) copy(env.TEST_HEX || "package.tar", target);
+  if (url.startsWith("https://hex.pm/api/")) {
+    const countPath = path.join(root, "metadata-reads");
+    const count = fs.existsSync(countPath) ? Number(fs.readFileSync(countPath, "utf8")) : 0;
+    fs.writeFileSync(countPath, String(count + 1));
+    if (env.TEST_METADATA_RETRY && count === 0) process.exit(22);
+    copy(env.TEST_METADATA || "metadata.json", target);
+    if (env.TEST_DOCS_RETRY && count === 0) {
+      const metadata = JSON.parse(fs.readFileSync(target, "utf8"));
+      fs.writeFileSync(target, JSON.stringify({...metadata, has_docs:false}));
+    }
+  }
+  else if (url.startsWith("https://repo.hex.pm/")) {
+    const countPath = path.join(root, "tarball-reads");
+    const count = fs.existsSync(countPath) ? Number(fs.readFileSync(countPath, "utf8")) : 0;
+    fs.writeFileSync(countPath, String(count + 1));
+    if (env.TEST_TARBALL_FAIL || (env.TEST_TARBALL_RETRY && count === 0)) process.exit(22);
+    copy(env.TEST_HEX || "package.tar", target);
+  }
   else copy(path.basename(url), target);
 } else if (name === "trellis") {
   if (args[0] === "publish") {
@@ -255,6 +338,100 @@ if (name === "git") {
     execute("Generate and verify package SBOM");
     env.SBOM_SNAPSHOT = fs.readFileSync(output, "utf8").trim().split("\n").at(-1).slice("snapshot=".length);
     assert.equal(fs.readFileSync(env.SBOM_SNAPSHOT, "utf8"), JSON.stringify(document));
+    const sha256 = bytes => require("node:crypto").createHash("sha256").update(bytes).digest("hex");
+    const registryBytes = fs.readFileSync(path.join(dir, "registry.tar"));
+    const metadata = {
+      version: "1.0.0", package_url: "https://hex.pm/api/packages/shelf",
+      url: "https://hex.pm/api/packages/shelf/releases/1.0.0",
+      has_docs: true, checksum: sha256(registryBytes),
+    };
+    const startChecksums = calls().length;
+    const verify = (extra = {}, expected = 0) => {
+      const filename = extra.TEST_HEX || "registry.tar";
+      fs.writeFileSync(path.join(dir, "metadata.json"), JSON.stringify({
+        ...metadata, checksum: sha256(fs.readFileSync(path.join(dir, filename))),
+      }));
+      fs.writeFileSync(path.join(dir, "metadata-reads"), "0");
+      fs.writeFileSync(path.join(dir, "tarball-reads"), "0");
+      fs.writeFileSync(output, "");
+      const result = execute("Verify published Hex package checksums", {TEST_HEX: filename, ...extra}, expected);
+      if (expected !== 0) {
+        assert.equal(fs.readFileSync(output, "utf8"), "", "Failure must not emit verified outputs");
+        return result;
+      }
+      const verified = Object.fromEntries(fs.readFileSync(output, "utf8").trim().split("\n")
+        .map(line => [line.slice(0, line.indexOf("=")), line.slice(line.indexOf("=") + 1)]));
+      assert.deepEqual(Object.keys(verified).sort(), ["hex_path", "hex_sha256", "sbom_sha256"]);
+      assert.equal(verified.hex_sha256, sha256(fs.readFileSync(path.join(dir, filename))));
+      assert.equal(verified.sbom_sha256, sha256(fs.readFileSync(extra.SBOM_SNAPSHOT || env.SBOM_SNAPSHOT)));
+      assert(path.isAbsolute(verified.hex_path) && verified.hex_path.startsWith(`${dir}${path.sep}`));
+      assert.deepEqual(fs.readFileSync(verified.hex_path), fs.readFileSync(path.join(dir, filename)));
+      return verified;
+    };
+    const verified = verify();
+    assert.notEqual(verified.hex_sha256, sha256(fs.readFileSync(path.join(dir, "package.tar"))));
+    assert.deepEqual(fs.readFileSync(verified.hex_path), registryBytes);
+    for (const label of ["missing-sbom", "changed-sbom", "duplicate-sbom", "alias-sbom",
+      "parent-alias", "absolute-path", "duplicate-other", "duplicate-contents", "alias-contents",
+      "missing-contents", "truncated-gzip", "bad-gzip-crc", "not-gzip", "trailing-inner",
+      "truncated-member", "malformed-tar", "trailing-outer", "sbom-over", "unpacked-over",
+      "package-over", ...["symlink", "hardlink", "directory", "fifo", "device"]
+        .flatMap(kind => [kind, `outer-${kind}`])]) {
+      verify({TEST_HEX: `${label}.tar`}, 1);
+    }
+    for (const label of ["package-at", "unpacked-at"]) verify({TEST_HEX: `${label}.tar`});
+    verify({TEST_HEX: "sbom-at.tar", SBOM_SNAPSHOT: path.join(dir, "snapshot-at.json")});
+    verify({SBOM_SNAPSHOT: path.join(dir, "snapshot-over.json")}, 1);
+    verify({SBOM_SNAPSHOT: path.join(dir, "absent.json")}, 1);
+    for (const extra of [{SBOM_PACKAGE: "../shelf"}, {SBOM_VERSION: "1.0.0/other"},
+      {SBOM_PATH: "../priv/shelf.cdx.json"}]) verify(extra, 1);
+    const badMetadata = [
+      "{", "null", "[]", "{}", JSON.stringify({...metadata, checksum: "0".repeat(64)}),
+      JSON.stringify({...metadata, checksum: "not-sha256"}),
+      JSON.stringify({...metadata, version: "2.0.0"}),
+      JSON.stringify({...metadata, package_url: "https://hex.pm/api/packages/other"}),
+      JSON.stringify({...metadata, url: "https://hex.pm/api/packages/shelf/releases/2.0.0"}),
+      JSON.stringify({...metadata, has_docs: "true"}),
+      JSON.stringify({...metadata, checksum: undefined}),
+    ];
+    for (const contents of badMetadata) {
+      fs.writeFileSync(path.join(dir, "bad-metadata.json"), contents);
+      verify({TEST_METADATA: "bad-metadata.json"}, 1);
+      assert.equal(fs.readFileSync(path.join(dir, "metadata-reads"), "utf8"), "1");
+    }
+    const metadataJson = JSON.stringify(metadata);
+    for (const delta of [0, 1]) {
+      fs.writeFileSync(path.join(dir, "sized-metadata.json"),
+        metadataJson.padEnd(1024 * 1024 + delta, " "));
+      verify({TEST_METADATA: "sized-metadata.json"}, delta);
+    }
+    fs.writeFileSync(path.join(dir, "no-docs.json"), JSON.stringify({...metadata, has_docs: false}));
+    verify({TEST_METADATA: "no-docs.json"}, 1);
+    assert.equal(fs.readFileSync(path.join(dir, "metadata-reads"), "utf8"), "3");
+    for (const extra of [{TEST_DOCS_RETRY: "1"}, {TEST_METADATA_RETRY: "1"}]) {
+      verify(extra);
+      assert.equal(fs.readFileSync(path.join(dir, "metadata-reads"), "utf8"), "2");
+    }
+    verify({TEST_TARBALL_RETRY: "1"});
+    assert.equal(fs.readFileSync(path.join(dir, "tarball-reads"), "utf8"), "2");
+    verify({TEST_TARBALL_FAIL: "1"}, 1);
+    assert.equal(fs.readFileSync(path.join(dir, "tarball-reads"), "utf8"), "3");
+    assert.equal(fs.readFileSync(path.join(dir, "metadata-reads"), "utf8"), "1");
+    const beforeUnavailable = calls().length;
+    verify({TEST_FAIL: "curl"}, 1);
+    assert.equal(calls().length - beforeUnavailable, 3, "Unavailable metadata has three bounded reads");
+    const checksumCalls = calls().slice(startChecksums);
+    assert(checksumCalls.every(c => c.name === "curl" && c.secrets.length === 0),
+      "Dormant verification must only perform unauthenticated registry reads");
+    for (const call of checksumCalls) {
+      assert.equal(call.args[0], "--disable", "curl config must not override read-only bounded requests");
+      for (const [option, value] of [["--connect-timeout", "10"], ["--max-time", "30"],
+        ["--proto", "=https"]]) assert.equal(call.args[call.args.indexOf(option) + 1], value);
+      assert(!call.args.includes("--location") && !call.args.includes("--retry"));
+      const isMetadata = call.args.some(arg => arg.startsWith("https://hex.pm/api/"));
+      assert.equal(call.args[call.args.indexOf("--max-filesize") + 1],
+        String((isMetadata ? 1 : 16) * 1024 * 1024));
+    }
     const generation = calls().filter(c => ["gleam", "licence_audit"].includes(c.name));
     assert(generation.every(c => c.secrets.length === 0), "Generation must not receive release secrets");
     assert(generation.some(c => c.name === "licence_audit" &&
@@ -656,6 +833,11 @@ async function tests() {
   }
   nativeShellTests();
   sbomShellTests();
+  const checksumStep = step("Verify published Hex package checksums");
+  assert(checksumStep.includes("if: ${{ false }}"), "A2 must stay unconditionally disabled");
+  assert(!workflow.includes("require_sbom_attestation"), "A2 must not expose an activation switch");
+  assert(!checksumStep.includes("secrets.") && !checksumStep.includes("steps.app.") &&
+    !checksumStep.includes("git_header"), "A2 must not receive release credentials");
   await nativeTaggedRetryTests();
   await nativeSbomContractTests();
   for (const name of ["Select SBOM package and exact tag", "Install native licence_audit",
