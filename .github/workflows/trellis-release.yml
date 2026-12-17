@@ -692,10 +692,19 @@ jobs:
                       raise ValueError("Hex decompression limit exceeded")
                   return data
 
+          class StrictTarInfo(tarfile.TarInfo):
+              @classmethod
+              def fromtarfile(cls, archive):
+                  try:
+                      return super().fromtarfile(archive)
+                  except (tarfile.InvalidHeaderError, tarfile.TruncatedHeaderError) as error:
+                      # TarFile.next() otherwise treats these as EOF after a member.
+                      raise tarfile.ReadError("Invalid or truncated Hex archive header") from error
+
           def members(source):
               seen = set()
               # One block buffering leaves no unread tar data before the drain.
-              with tarfile.open(fileobj=source, mode="r|", bufsize=512) as archive:
+              with tarfile.open(fileobj=source, mode="r|", bufsize=512, tarinfo=StrictTarInfo) as archive:
                   for member in archive:
                       parts = member.name.split("/")
                       if (any(part in ("", ".", "..") for part in parts)

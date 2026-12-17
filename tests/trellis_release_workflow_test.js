@@ -142,7 +142,8 @@ def archive(data, output, stamp=0):
             entry.mtime = stamp
             package.addfile(entry, io.BytesIO(value))
 archive(data, "package.tar")
-archive(data, "registry.tar", 123456)
+# Fractional timestamps exercise legitimate PAX metadata in both archive layers.
+archive(data, "registry.tar", 123456.25)
 archive(b"mismatched", "wrong.tar")
 
 # Explicit tar blocks allow exact limit boundaries (including post-end padding).
@@ -191,6 +192,10 @@ nested("bad-gzip-crc", compressed=bytes(corrupt))
 nested("not-gzip", compressed=b"not gzip")
 nested("trailing-inner", compressed=gzip.compress(tar([sbom]) + tar([sbom]), mtime=0))
 nested("truncated-member", compressed=gzip.compress(tar([sbom])[:520], mtime=0))
+for label, header in [("truncated-header", b"bad"), ("invalid-header", b"x" * 512)]:
+    nested(f"inner-{label}", compressed=gzip.compress(tar([sbom])[:-1024] + header, mtime=0))
+    content = ("contents.tar.gz", gzip.compress(tar([sbom]), mtime=0), tarfile.REGTYPE)
+    (root / f"outer-{label}.tar").write_bytes(tar([content])[:-1024] + header)
 (root / "malformed-tar.tar").write_bytes(b"not a tar")
 (root / "trailing-outer.tar").write_bytes((root / "registry.tar").read_bytes() + b"unexpected")
 for delta, label in [(0, "at"), (1, "over")]:
@@ -372,6 +377,19 @@ if (name === "git") {
     const verified = verify();
     assert.notEqual(verified.hex_sha256, sha256(fs.readFileSync(path.join(dir, "package.tar"))));
     assert.deepEqual(fs.readFileSync(verified.hex_path), registryBytes);
+    const headerFailures = [];
+    for (const layer of ["inner", "outer"]) {
+      for (const kind of ["truncated-header", "invalid-header"]) {
+        const label = `${layer}-${kind}`;
+        try {
+          const rejected = verify({TEST_HEX: `${label}.tar`}, 1);
+          assert.match(rejected.stderr, /Invalid or truncated Hex archive header/);
+        } catch (error) {
+          headerFailures.push(`${label}: ${error.message}`);
+        }
+      }
+    }
+    assert.deepEqual(headerFailures, [], "Every corrupt post-member header must fail without verified outputs");
     for (const label of ["missing-sbom", "changed-sbom", "duplicate-sbom", "alias-sbom",
       "parent-alias", "absolute-path", "duplicate-other", "duplicate-contents", "alias-contents",
       "missing-contents", "truncated-gzip", "bad-gzip-crc", "not-gzip", "trailing-inner",
