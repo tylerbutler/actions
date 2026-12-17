@@ -607,8 +607,6 @@ jobs:
           tar -xOf "$directory/package.tar" contents.tar.gz |
             tar -xzOf - "$SBOM_PATH" | cmp "$SBOM_SNAPSHOT" -
 
-      # A2 development only. A3 must establish ownership and attestation enforcement
-      # before replacing this literal gate; sbom_package alone must not enable it.
       - name: Verify published Hex package checksums
         id: hex_checksums
         if: ${{ false }}
