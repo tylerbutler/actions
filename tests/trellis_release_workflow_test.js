@@ -4,6 +4,7 @@ const os = require("node:os");
 const path = require("node:path");
 const {spawnSync} = require("node:child_process");
 const workflow = fs.readFileSync(".github/workflows/trellis-release.yml", "utf8");
+const attestedWorkflow = fs.readFileSync(".github/workflows/trellis-release-attested.yml", "utf8");
 const AsyncFunction = Object.getPrototypeOf(async function () {}).constructor;
 const SHA = "a".repeat(40);
 const OLD = "b".repeat(40);
@@ -14,7 +15,7 @@ const pr = (extra = {}) => ({
 });
 
 async function run(name, options = {}) {
-  const source = workflow.match(new RegExp(`// script: ${name}\\n([\\s\\S]*?)// end-script`))[1];
+  const source = (options.workflow || workflow).match(new RegExp(`// script: ${name}\\n([\\s\\S]*?)// end-script`))[1];
   const outputs = {}, writes = [], commands = [], commandEnvs = [], secrets = [], summaries = [];
   const context = {repo: {owner: "example", repo: "repo"}, eventName: options.event || "push",
     ref: options.ref || "refs/heads/main", serverUrl: "https://github.com",
@@ -26,6 +27,10 @@ async function run(name, options = {}) {
     GITHUB_RUN_ATTEMPT: "2", GITHUB_WORKSPACE: process.cwd(),
     PRE: "", SET: "", BUMP: "", ...options.env};
   const rest = {
+    actions: {getWorkflowRun: async () => ({data: {referenced_workflows: [{
+      path: `tylerbutler/actions/.github/workflows/trellis-release-attested.yml@${options.pin || SHA}`,
+      sha: options.pin || SHA,
+    }]}})},
     git: {getRef: async () => ({data: {object: {sha: options.baseSha || SHA}}})},
     pulls: {get: async () => ({data: options.pr || pr()}), list: "pulls"},
     repos: {
@@ -208,6 +213,21 @@ for delta, label in [(0, "at"), (1, "over")]:
     package.write_bytes((root / "registry.tar").read_bytes())
     with package.open("ab") as output:
         output.truncate(size)
+`]);
+    command("python3", ["-c", `
+import pathlib, sys, tarfile
+sys.path.insert(0, ${JSON.stringify(path.resolve("_common"))})
+from hex_release import verify_archive
+root = pathlib.Path(".")
+positive = {"package.tar", "registry.tar", "package-at.tar", "unpacked-at.tar", "sbom-at.tar"}
+for package in root.glob("*.tar"):
+    sbom = root / ("snapshot-at.json" if package.name == "sbom-at.tar" else "document.json")
+    try:
+        verify_archive(package.read_bytes(), "shelf", sbom.read_bytes())
+    except (ValueError, tarfile.TarError, EOFError, OSError):
+        assert package.name not in positive, package.name
+    else:
+        assert package.name in positive, package.name
 `]);
     const nativeDir = path.join(dir, "licence_audit-v0.15.0-x86_64-linux-glibc");
     fs.mkdirSync(nativeDir);
@@ -650,6 +670,45 @@ exit "$TEST_EXIT"
 }
 
 async function tests() {
+  const contract = {ACTIONS_REVISION: SHA, TRELLIS_VERSION: "1.9.0", GLEAM_VERSION: "1.19.2",
+    SBOM_PACKAGE: "fixture", LICENCE_AUDIT_VERSION: "0.15.0"};
+  const preflight = options => run("attested-preflight", {workflow: attestedWorkflow,
+    ...options, env: {...contract, ...options?.env}});
+  await preflight();
+  for (const env of [{TRELLIS_VERSION: "1.8.2"}, {TRELLIS_VERSION: "1.10.0"},
+    {GLEAM_VERSION: "1.13.0"}, {SBOM_PACKAGE: "../fixture"}, {ACTIONS_REVISION: "main"},
+    {REQUIRED_JOBS: '["tests"]'}, {QUALIFICATION_RESULTS: "[]"}]) {
+    await assert.rejects(preflight({env}), /contract|qualification/);
+  }
+  await assert.rejects(preflight({pin: OLD}), /immutable called workflow/);
+  assert.equal((await preflight({event: "pull_request",
+    statuses: {[SHA]: [{context: "trellis/release", state: "pending"}]}})).outputs.prior_state, "pending");
+  await preflight({env: {REQUIRED_JOBS: '["tests"]', QUALIFICATION_RESULTS: '{"tests":{"result":"success"}}'}});
+  const jobNames = ["preflight", "select", "publish", "attest", "finalize"];
+  const jobResults = Object.fromEntries(jobNames.map(name => [name, {result: "success"}]));
+  const status = results => run("attested-status", {workflow: attestedWorkflow,
+    env: {RESULTS: JSON.stringify(results)}});
+  assert.equal((await status(jobResults)).outputs.complete, "true");
+  for (const job of jobNames) {
+    for (const outcome of ["failure", "skipped", "cancelled", undefined]) {
+      let observed;
+      await assert.rejects(run("attested-status", {workflow: attestedWorkflow,
+        env: {RESULTS: JSON.stringify({...jobResults, [job]: {result: outcome}})},
+        observe: value => observed = value}), /did not succeed/);
+      assert.equal(observed.outputs.complete, "false");
+      assert.equal(observed.writes[0].state, "failure");
+    }
+  }
+  const signer = attestedWorkflow.split("\n  attest:\n")[1].split("\n  finalize:")[0];
+  assert(!signer.includes("secrets.") && !signer.includes("path: product") && !signer.includes("HEXPM_API_KEY"));
+  assert(signer.includes("repository: tylerbutler/actions") && signer.includes("ref: ${{ inputs.actions_revision }}"));
+  assert(signer.includes("id-token: write") && signer.includes("attestations: write")
+    && !signer.includes("contents: write") && !signer.includes("artifact-metadata: write"));
+  const finalizer = attestedWorkflow.split("\n  finalize:\n")[1].split("\n  status:")[0];
+  assert(finalizer.includes("needs: [select, publish, attest]") && !finalizer.includes("always()"));
+  assert(attestedWorkflow.includes("always() && needs.select.outputs.release_sha != ''"));
+  assert(attestedWorkflow.includes("needs.status.outputs.complete == 'true'"));
+  assert(!attestedWorkflow.includes("phase: publish"), "Opt-in path must not enter the legacy publisher");
   for (const phase of ["all", "select", "publish", "prepare", "complete"]) {
     let observed;
     await assert.rejects(run("select", {event: "pull_request",
