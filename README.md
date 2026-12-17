@@ -480,7 +480,24 @@ permissions:
   statuses: write
   id-token: write
   attestations: write
+
+jobs:
+  release:
+    uses: tylerbutler/actions/.github/workflows/trellis-release-attested.yml@0e0c858a543b5e91a44200d117a173bef89857aa # ratchet:tylerbutler/actions/.github/workflows/trellis-release-attested.yml@main
+    with:
+      actions_revision: 0e0c858a543b5e91a44200d117a173bef89857aa
+      sbom_package: my_package
+      licence_audit_version: '0.15.0'
+      gleam_version: '1.19.2'
+      erlang_version: '28'
+    secrets:
+      hex_api_key: ${{ secrets.HEXPM_API_KEY }}
+      app_id: ${{ secrets.RELEASE_APP_ID }}
+      app_private_key: ${{ secrets.RELEASE_APP_PRIVATE_KEY }}
 ```
+
+The example pins the implementation commit; review and qualify it before
+adoption. Keep `actions_revision` synchronized when updating the workflow pin.
 
 The publisher has read-only GitHub permissions, no OIDC token, and a Hex key
 only in its native publication step. It generates and validates the SBOM without
