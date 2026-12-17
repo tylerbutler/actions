@@ -258,7 +258,7 @@ permissions:
   attestations: write
 jobs:
   release:
-    uses: tylerbutler/actions/.github/workflows/trellis-release.yml@9d2a7c45ab9c7e04a3ac35445f187840f126ac47 # ratchet:tylerbutler/actions/.github/workflows/trellis-release.yml@main
+    uses: tylerbutler/actions/.github/workflows/trellis-release.yml@9ca871f039bbd1a026fe8abf031d8a812b731f83 # ratchet:tylerbutler/actions/.github/workflows/trellis-release.yml@main
     with:
       trellis_version: '1.3.0'
       release_mode: mixed
@@ -282,8 +282,8 @@ your own workflow. Do not add a second tag-triggered publisher to this recipe.
 
 The same workflow supports `phase: all` (the default), `select`, `publish`,
 `prepare`, and `complete`. These are phases of the existing coordinator, not
-another release implementation. Use one reviewed Actions commit containing this
-interface for every call; the older pinned example above predates these inputs.
+another release implementation. Use the same reviewed Actions commit for every
+phase; the example above pins this interface.
 
 | Phase | Contract |
 |-------|----------|
