@@ -1,0 +1,18 @@
+name: Verify published Hex package checksums
+description: Internal release verifier consuming the SBOM_PACKAGE, SBOM_VERSION, SBOM_PATH, and SBOM_SNAPSHOT environment
+outputs:
+  hex_sha256:
+    description: SHA256 of the verified registry download
+    value: ${{ steps.verify.outputs.hex_sha256 }}
+  sbom_sha256:
+    description: SHA256 of the retained and embedded SBOM
+    value: ${{ steps.verify.outputs.sbom_sha256 }}
+  hex_path:
+    description: Runner-local verified tarball path
+    value: ${{ steps.verify.outputs.hex_path }}
+runs:
+  using: composite
+  steps:
+    - id: verify
+      shell: bash
+      run: python3 "$GITHUB_ACTION_PATH/../verify_hex_sbom.py"

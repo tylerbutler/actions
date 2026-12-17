@@ -89,6 +89,10 @@ function step(name) {
 }
 
 function shell(name) {
+  if (name === "Verify published Hex package checksums") {
+    return fs.readFileSync("_common/verify-hex-package/action.yml", "utf8")
+      .match(/^\s+run: (.+)$/m)[1];
+  }
   return step(name).split("        run: |\n")[1].split("\n")
     .map(line => line.replace(/^          /, "")).join("\n");
 }
@@ -305,6 +309,7 @@ if (name === "git") {
     const output = path.join(dir, "output"), commands = path.join(dir, "commands");
     const env = {...process.env, PATH: `${bin}:${process.env.PATH}`, TEST_ROOT: dir, TEST_GIT: git,
       RUNNER_TEMP: dir, GITHUB_OUTPUT: output, GITHUB_PATH: path.join(dir, "tool-path"),
+      GITHUB_ACTION_PATH: path.resolve("_common/verify-hex-package"),
       RELEASE_SHA: sha, SBOM_PACKAGE: "shelf", SBOM_VERSION: "1.0.0", SBOM_PATH: "priv/shelf.cdx.json",
       SBOM_ASSET: "shelf-v1.0.0.cdx.json", SBOM_TAG: "shelf-v1.0.0", LICENCE_AUDIT_VERSION: "0.15.0",
       SOURCE_DATE_EPOCH: "0"};
