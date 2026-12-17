@@ -14,13 +14,13 @@ const pr = (extra = {}) => ({
 });
 
 async function run(name, options = {}) {
-  const source = workflow.match(new RegExp(`// script: ${name}\\n([\\s\\S]*?)// end-script`))[1];
+  const source = (options.workflow || workflow).match(new RegExp(`// script: ${name}\\n([\\s\\S]*?)// end-script`))[1];
   const outputs = {}, writes = [], commands = [], commandEnvs = [], secrets = [], summaries = [];
-  const context = {repo: {owner: "example", repo: "repo"}, eventName: options.event || "push",
-    ref: options.ref || "refs/heads/main", serverUrl: "https://github.com",
+  const context = {repo: {owner: "example", repo: "repo"}, sha: options.sourceSha || SHA, eventName: options.event || "push",
+    ref: options.ref || "refs/heads/main", serverUrl: options.serverUrl || "https://github.com",
     runId: 123, payload: {action: options.action || "closed", pull_request: options.eventPr || pr()}};
   const env = {RELEASE_BASE: "main", RELEASE_BRANCH: "release/pending", RELEASE_MODE: options.mode || "hex",
-    GLEAM_VERSION: "1.13.0", ERLANG_VERSION: "28", WORKING_DIRECTORY: ".", RELEASE_SHA: SHA,
+    GLEAM_VERSION: "1.19.2", ERLANG_VERSION: "28", TRELLIS_VERSION: "1.9.0", WORKING_DIRECTORY: ".", RELEASE_SHA: SHA,
     PREPARATION_TOKEN: "test-token", PUBLICATION_TOKEN: "publish-token",
     QUALIFICATION_OUTCOME: "success", REQUIRED_JOBS: "[]", QUALIFICATION_RESULTS: "{}",
     GITHUB_RUN_ATTEMPT: "2", GITHUB_WORKSPACE: process.cwd(),
@@ -72,6 +72,7 @@ async function run(name, options = {}) {
     addRaw: text => {summaries.push(text); return summary;},
     write: async () => {},
   };
+  options.observe?.({outputs, writes, commands});
   await new AsyncFunction("github", "context", "core", "exec", "process", "require", source)(
     {rest, paginate}, context, {setOutput: (k,v) => outputs[k] = v, info: () => {},
       setSecret: value => secrets.push(value), summary}, exec, {env}, require);
@@ -118,25 +119,25 @@ function sbomShellTests() {
         name, version: "1.0.0", scope: ["runtime", "shared"].includes(name) ? "required" : "optional",
       }))};
     fs.writeFileSync(path.join(dir, "document.json"), JSON.stringify(document));
-    // Real nested Hex archives exercise byte comparison rather than mocking tar/cmp.
-    command("python3", ["-c", `
-import io, pathlib, tarfile
-root = pathlib.Path(".")
-data = (root / "document.json").read_bytes()
-def archive(data, output):
-    inner = io.BytesIO()
-    with tarfile.open(fileobj=inner, mode="w:gz") as contents:
-        entry = tarfile.TarInfo("priv/shelf.cdx.json")
-        entry.size = len(data)
-        contents.addfile(entry, io.BytesIO(data))
-    payload = inner.getvalue()
-    with tarfile.open(output, mode="w") as package:
-        entry = tarfile.TarInfo("contents.tar.gz")
-        entry.size = len(payload)
-        package.addfile(entry, io.BytesIO(payload))
-archive(data, "package.tar")
-archive(b"mismatched", "wrong.tar")
-`]);
+    // Exercise native tar/cmp against real nested archives, without another archive parser.
+    const contents = path.join(dir, "contents"), outer = path.join(dir, "outer");
+    fs.mkdirSync(path.join(contents, "priv"), {recursive: true});
+    fs.mkdirSync(outer);
+    const pack = (filename, sbom = JSON.stringify(document)) => {
+      fs.writeFileSync(path.join(contents, "priv", "shelf.cdx.json"), sbom);
+      command("tar", ["-czf", path.join(outer, "contents.tar.gz"), "-C", contents, "priv/shelf.cdx.json"]);
+      command("tar", ["-cf", filename, "-C", outer, "contents.tar.gz"]);
+    };
+    pack("package.tar");
+    pack("wrong.tar", "mismatched");
+    pack("registry.tar");
+    // Outer padding can differ while retaining the exact same embedded SBOM.
+    fs.appendFileSync(path.join(dir, "registry.tar"), Buffer.alloc(512));
+    fs.writeFileSync(path.join(dir, "malformed.tar"), "not a tar");
+    for (const [label, size] of [["at", 16777216], ["over", 16777217]]) {
+      fs.copyFileSync(path.join(dir, "registry.tar"), path.join(dir, `package-${label}.tar`));
+      fs.truncateSync(path.join(dir, `package-${label}.tar`), size);
+    }
     const nativeDir = path.join(dir, "licence_audit-v0.15.0-x86_64-linux-glibc");
     fs.mkdirSync(nativeDir);
     fs.writeFileSync(path.join(nativeDir, "licence_audit"),
@@ -169,11 +170,20 @@ if (name === "git") {
   if (env.TEST_CHANGE_HEAD) cp.execFileSync(env.TEST_GIT, ["checkout", "--detach", env.TEST_CHANGE_HEAD]);
 } else if (name === "curl") {
   const url = args.find(arg => arg.startsWith("https://")), target = args[args.indexOf("-o")+1];
-  if (url.startsWith("https://repo.hex.pm/")) copy(env.TEST_HEX || "package.tar", target);
+  if (url.startsWith("https://repo.hex.pm/")) {
+    copy(env.TEST_HEX || "package.tar", target);
+  }
   else copy(path.basename(url), target);
 } else if (name === "trellis") {
   if (args[0] === "publish") {
-    if (!fs.existsSync(path.join(root, "published"))) fs.writeFileSync(path.join(root, "published"), "1");
+    const existing = fs.existsSync(path.join(root, "published"));
+    if (!existing) fs.writeFileSync(path.join(root, "published"), "1");
+    if (args.includes("--report")) {
+      const digest = require("node:crypto").createHash("sha256").update(fs.readFileSync(path.join(root, "registry.tar"))).digest("hex");
+      fs.writeFileSync(args[args.indexOf("--report") + 1], JSON.stringify({schema:"trellis.publish/1",
+        packages:[{package:"shelf",version:"1.0.0",outcome:existing ? "skipped" : "matched",
+          ...(existing ? {} : {sha256:digest})}]}));
+    }
   } else if (args[0] === "tag") {
     const found = cp.spawnSync(env.TEST_GIT, ["rev-parse","--verify","refs/tags/shelf-v1.0.0"], {stdio:"ignore"});
     if (found.status !== 0) cp.execFileSync(env.TEST_GIT, ["tag","shelf-v1.0.0"]);
@@ -242,19 +252,132 @@ if (name === "git") {
     execute("Generate and verify package SBOM", {TEST_MUTATE_LOCK: "true"}, 1);
     fs.writeFileSync(path.join(dir, "manifest.toml"), manifest);
     execute("Generate and verify package SBOM", {TEST_EXPORT: "wrong.tar"}, 1);
+    execute("Generate and verify package SBOM", {TEST_EXPORT: "package-over.tar"}, 1);
+    fs.writeFileSync(path.join(dir, "trellis.toml"), "");
+    const adapter = execute("Generate and verify package SBOM", {}, 1);
+    assert.match(adapter.stdout, /separate SBOM qualification/);
+    fs.unlinkSync(path.join(dir, "trellis.toml"));
+    // Both table syntax and inline TOML must reject source bundles before generation/publication.
+    const project = fs.readFileSync(path.join(dir, "gleam.toml"), "utf8");
+    for (const bundle of ['[tools.trellis.publish.bundle]\ninclude=["shelf"]\n',
+      '[tools.trellis.publish]\nbundle={include=["shelf"]}\n']) {
+      fs.writeFileSync(path.join(dir, "gleam.toml"), project + bundle);
+      command(git, ["add", "gleam.toml"]);
+      command(git, ["commit", "-qm", "bundle"]);
+      const before = calls().length;
+      const rejected = execute("Generate and verify package SBOM", {
+        RELEASE_SHA: command(git, ["rev-parse", "HEAD"]),
+      }, 1);
+      assert.match(rejected.stdout, /not use a source bundle/);
+      assert(!calls().slice(before).some(c => ["licence_audit", "trellis"].includes(c.name)));
+    }
+    command(git, ["checkout", "--detach", sha]);
     for (const bad of [
       {...document, specVersion: "1.5"},
       {...document, metadata: {component: {name: "other", version: "1.0.0"}}},
-      {...document, components: document.components.slice(1)},
-      {...document, components: document.components.map(c => ({...c, scope: "required"}))},
+      {...document, metadata: {component: {name: "shelf", version: "2.0.0"}}},
     ]) {
       fs.writeFileSync(path.join(dir, "document.json"), JSON.stringify(bad));
       execute("Generate and verify package SBOM", {}, 1);
     }
+    fs.writeFileSync(path.join(dir, "document.json"), JSON.stringify(document).padEnd(16 * 1024 * 1024 + 1));
+    execute("Generate and verify package SBOM", {}, 1);
+    const atLimit = JSON.stringify(document).padEnd(16 * 1024 * 1024);
+    fs.writeFileSync(path.join(dir, "document.json"), atLimit);
+    pack("sbom-at.tar", atLimit);
+    execute("Generate and verify package SBOM", {TEST_EXPORT: "sbom-at.tar"});
     fs.writeFileSync(path.join(dir, "document.json"), JSON.stringify(document));
     execute("Generate and verify package SBOM");
     env.SBOM_SNAPSHOT = fs.readFileSync(output, "utf8").trim().split("\n").at(-1).slice("snapshot=".length);
     assert.equal(fs.readFileSync(env.SBOM_SNAPSHOT, "utf8"), JSON.stringify(document));
+    const sha256 = bytes => require("node:crypto").createHash("sha256").update(bytes).digest("hex");
+    const registryBytes = fs.readFileSync(path.join(dir, "registry.tar"));
+    const reportFor = (filename = "registry.tar", change = {}) => {
+      const report = {schema: "trellis.publish/1", packages: [{
+        package: "shelf", version: "1.0.0", outcome: "matched",
+        sha256: sha256(fs.readFileSync(path.join(dir, filename))), ...change,
+      }]};
+      const target = path.join(dir, "report.json");
+      fs.writeFileSync(target, JSON.stringify(report));
+      return target;
+    };
+    env.TRELLIS_REPORT = reportFor();
+    const startChecksums = calls().length;
+    const verify = (extra = {}, expected = 0) => {
+      const filename = extra.TEST_HEX || "registry.tar";
+      fs.writeFileSync(output, "");
+      const result = execute("Verify published Hex package checksums", {TEST_HEX: filename, ...extra}, expected);
+      if (expected !== 0) {
+        assert.equal(fs.readFileSync(output, "utf8"), "", "Failure must not emit verified outputs");
+        return result;
+      }
+      const verified = Object.fromEntries(fs.readFileSync(output, "utf8").trim().split("\n")
+        .map(line => [line.slice(0, line.indexOf("=")), line.slice(line.indexOf("=") + 1)]));
+      assert.deepEqual(Object.keys(verified).sort(), ["hex_sha256", "sbom_sha256"]);
+      assert.equal(verified.hex_sha256, sha256(fs.readFileSync(path.join(dir, filename))));
+      assert.equal(verified.sbom_sha256, sha256(fs.readFileSync(extra.SBOM_SNAPSHOT || env.SBOM_SNAPSHOT)));
+      return verified;
+    };
+    const verified = verify();
+    env.SBOM_SHA256 = verified.sbom_sha256;
+    assert.notEqual(verified.hex_sha256, sha256(fs.readFileSync(path.join(dir, "package.tar"))));
+    for (const filename of ["wrong.tar", "malformed.tar", "package-over.tar"]) {
+      verify({TEST_HEX: filename, TRELLIS_REPORT: reportFor(filename)}, 1);
+    }
+    verify({TEST_HEX: "package-at.tar", TRELLIS_REPORT: reportFor("package-at.tar")});
+    reportFor();
+    verify({TEST_HEX: "wrong.tar"}, 1);
+    verify({SBOM_SNAPSHOT: path.join(dir, "absent.json")}, 1);
+    for (const outcome of ["skipped", "staged", "blocked", "failed", "unknown", ""]) {
+      verify({TRELLIS_REPORT: reportFor("registry.tar", {outcome})}, 1);
+    }
+    for (const change of [{version: "2.0.0"}, {package: "other"}, {sha256: "0".repeat(64)},
+      {sha256: ""}, {sha256: null}, {sha256: "bad\ninjection=1"}]) {
+      verify({TRELLIS_REPORT: reportFor("registry.tar", change)}, 1);
+    }
+    const nativeReport = fs.readFileSync(reportFor(), "utf8");
+    for (const contents of ["{", "null", "[]", "{}", nativeReport.replace("publish/1", "publish/2"),
+      nativeReport + nativeReport, JSON.stringify({schema: "trellis.publish/1", packages:
+        [...JSON.parse(nativeReport).packages, ...JSON.parse(nativeReport).packages]})]) {
+      fs.writeFileSync(env.TRELLIS_REPORT, contents);
+      verify({}, 1);
+    }
+    for (const delta of [0, 1]) {
+      fs.writeFileSync(env.TRELLIS_REPORT, nativeReport.padEnd(1024 * 1024 + delta));
+      verify({}, delta);
+    }
+    reportFor();
+    verify({TEST_FAIL: "curl"}, 1);
+    const signer = (extra = {}, expected = 0) => {
+      fs.writeFileSync(output, "");
+      const result = execute("Reverify published Hex package", {
+        TEST_HEX: "registry.tar", EXPECTED_HEX_SHA256: verified.hex_sha256,
+        EXPECTED_SBOM_SHA256: verified.sbom_sha256, ...extra,
+      }, expected);
+      if (expected !== 0) {
+        assert.equal(fs.readFileSync(output, "utf8"), "", "Failure must not emit a subject path");
+      } else {
+        const subject = fs.readFileSync(output, "utf8").trim().slice("hex_path=".length);
+        assert.deepEqual(fs.readFileSync(subject), registryBytes);
+      }
+      return result;
+    };
+    signer();
+    for (const extra of [{TEST_HEX: "wrong.tar"}, {TEST_FAIL: "curl"},
+      {EXPECTED_HEX_SHA256: ""}, {EXPECTED_HEX_SHA256: "0".repeat(64)},
+      {EXPECTED_SBOM_SHA256: ""}, {EXPECTED_SBOM_SHA256: "0".repeat(64)},
+      {SBOM_SNAPSHOT: path.join(dir, "absent.json")}]) signer(extra, 1);
+    const checksumCalls = calls().slice(startChecksums);
+    assert(checksumCalls.every(c => c.name === "curl" && c.secrets.length === 0),
+      "Verification must only perform unauthenticated registry reads");
+    for (const call of checksumCalls) {
+      assert.equal(call.args[0], "--disable", "curl config must not override read-only bounded requests");
+      for (const [option, value] of [["--connect-timeout", "10"], ["--max-time", "30"],
+        ["--proto", "=https"]]) assert.equal(call.args[call.args.indexOf(option) + 1], value);
+      assert(!call.args.includes("--location"));
+      assert.equal(call.args[call.args.indexOf("--retry") + 1], "2");
+      assert.equal(call.args[call.args.indexOf("--max-filesize") + 1], "16777216");
+    }
     const generation = calls().filter(c => ["gleam", "licence_audit"].includes(c.name));
     assert(generation.every(c => c.secrets.length === 0), "Generation must not receive release secrets");
     assert(generation.some(c => c.name === "licence_audit" &&
@@ -267,18 +390,28 @@ if (name === "git") {
       assert.equal(result.status, 0, result.stderr);
     };
     publishRun();
-    execute("Verify published Hex SBOM", {TEST_HEX: "wrong.tar"}, 1);
-    execute("Verify published Hex SBOM", {TEST_FAIL: "curl"}, 1);
-    execute("Verify published Hex SBOM");
+    const report = fs.readFileSync(output, "utf8").trim().split("\n")
+      .findLast(line => line.startsWith("report=")).slice("report=".length);
+    verify({TRELLIS_REPORT: report});
+    const publishedReport = JSON.parse(fs.readFileSync(report, "utf8"));
+    fs.writeFileSync(report, JSON.stringify({...publishedReport,
+      packages: [{...publishedReport.packages[0], sha256: "0".repeat(64)}]}));
+    verify({TRELLIS_REPORT: report}, 1);
+    fs.writeFileSync(report, JSON.stringify(publishedReport));
+    verify({TEST_HEX: "wrong.tar"}, 1);
+    verify({TEST_FAIL: "curl"}, 1);
     command(git, ["tag", "shelf-v1.0.0"]);
     const asset = path.join(assets, env.SBOM_ASSET);
     execute("Reconcile GitHub Release SBOM", {GH_TOKEN: "fake-publish", TEST_UPLOAD_FAIL: "true"}, 1);
     assert(!fs.existsSync(asset));
-    // Recovery invokes the CLI again, but its published-version check skips republishing.
+    // Native publication owns retries; only a new matched report may resume signing.
     publishRun();
     assert.equal(fs.readFileSync(path.join(dir, "published"), "utf8"), "1");
-    execute("Generate and verify package SBOM");
-    execute("Verify published Hex SBOM");
+    const retryReport = fs.readFileSync(output, "utf8").trim().split("\n")
+      .findLast(line => line.startsWith("report=")).slice("report=".length);
+    verify({TRELLIS_REPORT: retryReport}, 1);
+    // Failed signing/finalization can reuse the successful publisher's retained digests/artifact.
+    signer();
     execute("Reconcile GitHub Release SBOM", {GH_TOKEN: "fake-publish"});
     assert.deepEqual(fs.readFileSync(asset), fs.readFileSync(env.SBOM_SNAPSHOT));
     const uploads = calls().filter(c => c.name === "gh" && c.args[1] === "upload").length;
@@ -454,6 +587,55 @@ exit "$TEST_EXIT"
 }
 
 async function tests() {
+  const signer = workflow.split("\n  attest:\n")[1].split("\n  finalize:")[0];
+  assert(!signer.includes("secrets.") && !signer.includes("path: product") && !signer.includes("HEXPM_API_KEY"));
+  assert(!signer.includes("actions/checkout") && !signer.includes("trellis publish"));
+  assert(signer.includes("id-token: write") && signer.includes("attestations: write")
+    && !signer.includes("contents: write") && !signer.includes("artifact-metadata: write"));
+  assert(signer.includes("artifact-ids: ${{ needs.release.outputs.sbom_artifact }}"));
+  assert(signer.includes("EXPECTED_SBOM_SHA256: ${{ needs.release.outputs.sbom_sha256 }}"));
+  assert(signer.includes("EXPECTED_HEX_SHA256: ${{ needs.release.outputs.hex_sha256 }}"));
+  assert(signer.includes('test "$GITHUB_SHA" = "$RELEASE_SHA"'));
+  assert(signer.includes("subject-path: ${{ steps.verified.outputs.hex_path }}"));
+  assert(signer.includes("push-to-registry: false") && signer.includes("create-storage-record: false"));
+  assert(!signer.includes("continue-on-error") && !signer.includes("gh attestation"), "Reruns sign without a recovery protocol");
+  const finalizer = workflow.split("\n  finalize:\n")[1].split("\n  prepare:")[0];
+  assert(finalizer.includes("needs: [release, attest]") && finalizer.includes("always()"));
+  const finalizeGate = step("Check out approved tag source").match(/if: (.*)/)[1];
+  const mayFinalize = new Function("needs", "inputs", `return ${finalizeGate}`);
+  for (const result of ["success", "failure", "skipped", "cancelled", ""]) {
+    const needs = {release: {result: "success", outputs: {publish_sha: SHA}}, attest: {result}};
+    assert.equal(mayFinalize(needs, {sbom_package: "shelf"}), result === "success");
+    assert(mayFinalize(needs, {sbom_package: ""}), "No-SBOM releases do not need an attestation");
+    needs.release.result = "failure";
+    assert(!mayFinalize(needs, {sbom_package: ""}));
+    assert(!mayFinalize(needs, {sbom_package: "shelf"}));
+  }
+  assert(workflow.includes("needs.finalize.outputs.complete == 'true'"));
+  const preparation = workflow.split("\n  prepare:\n")[1].match(/if: >-\n([\s\S]*?)    runs-on:/)[1];
+  const mayPrepare = new Function("needs", "inputs", "always", `return (${preparation})`);
+  for (const result of ["success", "failure", "skipped", "cancelled", ""]) {
+    const needs = {release: {result: "success", outputs: {}},
+      finalize: {result, outputs: {complete: "true"}}};
+    assert.equal(mayPrepare(needs, {phase: "all"}, () => true), result === "success");
+    needs.finalize.outputs.complete = "";
+    assert(!mayPrepare(needs, {phase: "all"}, () => true));
+    needs.release.outputs.prepare = "true";
+    assert(mayPrepare(needs, {phase: "prepare"}, () => true));
+    needs.release.result = "failure";
+    assert(!mayPrepare(needs, {phase: "prepare"}, () => true));
+  }
+  for (const env of [{TRELLIS_VERSION: "1.8.2"}, {TRELLIS_VERSION: "1.10.0"},
+    {GLEAM_VERSION: "1.13.0"}]) {
+    await assert.rejects(run("select", {env: {SBOM_PACKAGE: "shelf", LICENCE_AUDIT_VERSION: "0.15.0", ...env}}),
+      /report-supported Gleam/);
+  }
+  await assert.rejects(run("select", {event: "pull_request", sourceSha: OLD,
+    env: {SBOM_PACKAGE: "shelf", LICENCE_AUDIT_VERSION: "0.15.0"}}), /approved release merge SHA/);
+  await assert.rejects(run("select", {serverUrl: "https://enterprise.invalid",
+    env: {SBOM_PACKAGE: "shelf", LICENCE_AUDIT_VERSION: "0.15.0"}}), /requires GitHub.com/);
+  await assert.rejects(run("select", {env: {SBOM_PACKAGE: "shelf", RELEASE_PHASE: "complete",
+    EXPECTED_RELEASE_SHA: SHA}}), /coordinator-owned/);
   await qualifiedReleaseTests();
   for (const mode of ["hex", "mixed", "git_only"]) {
     const selected = await run("select", {event: "pull_request", mode});
@@ -526,13 +708,27 @@ async function tests() {
   await assert.rejects(run("sbom-select", {packageList, ciOutputs, tagPackages: {},
     env: {SBOM_PACKAGE: "shelf"}}), /resolver failed/);
   const sbomOutcomes = {SBOM_PACKAGE: "shelf", TAG_OUTCOME: "success", PUBLISH_OUTCOME: "success",
-    GENERATE_SBOM_OUTCOME: "success", HEX_SBOM_OUTCOME: "success", RELEASE_SBOM_OUTCOME: "success"};
+    GENERATE_SBOM_OUTCOME: "success", HEX_SBOM_OUTCOME: "success", ATTEST_OUTCOME: "success",
+    RELEASE_SBOM_OUTCOME: "success"};
   assert.equal((await run("publication-outcome", {env: sbomOutcomes})).outputs.complete, "true");
-  for (const key of ["GENERATE_SBOM_OUTCOME", "HEX_SBOM_OUTCOME", "RELEASE_SBOM_OUTCOME"]) {
+  for (const key of ["GENERATE_SBOM_OUTCOME", "HEX_SBOM_OUTCOME", "ATTEST_OUTCOME", "RELEASE_SBOM_OUTCOME"]) {
     for (const outcome of ["failure", "skipped", "cancelled", ""]) {
-      const failed = await run("publication-outcome", {env: {...sbomOutcomes, [key]: outcome}});
+      let failed;
+      await assert.rejects(run("publication-outcome", {env: {...sbomOutcomes, [key]: outcome},
+        observe: value => failed = value}), /completion refused/);
       assert.equal(failed.writes[0].state, "failure");
       assert(!failed.outputs.complete);
+    }
+    const successfulSbom = {...sbomOutcomes, QUALIFICATION_OUTCOME: "success",
+      PACKAGE_ARTIFACT: "native-package", ASSEMBLY_OUTCOME: "success"};
+    for (const key of ["QUALIFICATION_OUTCOME", "ASSEMBLY_OUTCOME", "PUBLISH_OUTCOME", "TAG_OUTCOME"]) {
+      for (const outcome of ["failure", "skipped", "cancelled", ""]) {
+        let failed;
+        await assert.rejects(run("publication-outcome", {env: {...successfulSbom, [key]: outcome},
+          observe: value => failed = value}), /completion refused/);
+        assert.equal(failed.writes[0].state, "failure");
+        assert(!failed.outputs.complete);
+      }
     }
   }
   await assert.rejects(run("select", {env: {GLEAM_VERSION: ""}}), /requires/);
@@ -562,13 +758,13 @@ async function tests() {
   assert(!completedOld.outputs.publish_sha);
   await assert.rejects(run("reserve-publication", {checkout: OLD}), /checkout changed/);
   assert.equal((await run("reserve-publication")).writes[0].state, "pending");
-  const reserved = await run("reserve-publication", {origin: "https://github.com/example/repo.git"});
+  const reserved = await run("tag-auth", {origin: "https://github.com/example/repo.git"});
   assert.equal(reserved.outputs.git_origin, "https://github.com/example/repo.git");
   assert.equal(reserved.outputs.git_header,
     "AUTHORIZATION: basic " + Buffer.from("x-access-token:publish-token").toString("base64"));
   assert(reserved.secrets.includes(reserved.outputs.git_header));
   for (const origin of ["https://github.com/example/repo", "https://github.com/example/repo.git"]) {
-    const auth = await run("reserve-publication", {origin});
+    const auth = await run("tag-auth", {origin});
     const env = {...process.env, GIT_CONFIG_COUNT: "2",
       GIT_CONFIG_KEY_0: `http.${auth.outputs.git_origin}.extraheader`, GIT_CONFIG_VALUE_0: "",
       GIT_CONFIG_KEY_1: `http.${auth.outputs.git_origin}.extraheader`,
@@ -582,10 +778,11 @@ async function tests() {
       {env, encoding: "utf8"});
     assert(!unrelated.stdout.includes(auth.outputs.git_header), "Authorization must not reach another repo");
   }
-  for (const name of ["reserve-publication", "prepare-gate"]) {
+  for (const name of ["reserve-publication", "tag-auth", "prepare-gate"]) {
     await assert.rejects(run(name, {closed: [], origin: "https://attacker.invalid/example/repo"}), /origin/);
   }
-  await assert.rejects(run("reserve-publication", {env: {PUBLICATION_TOKEN: "bad token"}}), /token/);
+  await assert.rejects(run("tag-auth", {checkout: OLD}), /Tag source changed/);
+  await assert.rejects(run("tag-auth", {env: {PUBLICATION_TOKEN: "bad token"}}), /token/);
   for (const mode of ["hex", "git_only", "mixed"]) {
     const failed = await run("publication-outcome", {mode, env: {TAG_OUTCOME: "failure", PUBLISH_OUTCOME: "success"}});
     assert.equal(failed.writes[0].state, "failure");
@@ -656,18 +853,29 @@ async function tests() {
   }
   nativeShellTests();
   sbomShellTests();
+  const checksumStep = step("Verify published Hex package checksums");
+  assert(checksumStep.includes("if: steps.select.outputs.publish_sha != '' && inputs.sbom_package != ''"));
+  assert(checksumStep.includes("sha256sum --check --strict -"));
+  assert(checksumStep.includes("cmp") && checksumStep.includes("timeout 30s"));
+  assert(!workflow.includes("python") && !workflow.includes("verify-hex-package"),
+    "SBOM integration uses native tools, not feature-specific Python or a custom verifier action");
+  assert.equal((workflow.match(/^\s*id-token: write/gm) || []).length, 1);
+  assert.equal((workflow.match(/^\s*attestations: write/gm) || []).length, 1);
+  assert(!checksumStep.includes("secrets.") && !checksumStep.includes("steps.app.") &&
+    !checksumStep.includes("git_header"), "Verification must not receive release credentials");
   await nativeTaggedRetryTests();
   await nativeSbomContractTests();
   for (const name of ["Select SBOM package and exact tag", "Install native licence_audit",
-    "Generate and verify package SBOM", "Verify published Hex SBOM", "Reconcile GitHub Release SBOM"]) {
+    "Generate and verify package SBOM", "Verify published Hex package checksums"]) {
     assert(step(name).includes("if: steps.select.outputs.publish_sha != '' && inputs.sbom_package != ''"));
     assert(!step(name).includes("always()"), "Failure must skip subsequent SBOM/release work");
   }
-  for (const name of ["Install native licence_audit", "Generate and verify package SBOM", "Verify published Hex SBOM"]) {
+  for (const name of ["Install native licence_audit", "Generate and verify package SBOM", "Verify published Hex package checksums"]) {
     assert(!step(name).includes("secrets.") && !step(name).includes("steps.app.") &&
       !step(name).includes("git_header"), "No publication or preparation secrets in SBOM tooling");
   }
-  const ordered = ["Generate and verify package SBOM", "Publish Hex members", "Verify published Hex SBOM",
+  const ordered = ["Generate and verify package SBOM", "Publish Hex members", "Verify published Hex package checksums",
+    "Attest verified Hex package",
     "Tag approved release", "Reconcile GitHub Release SBOM", "Record publication outcome"];
   for (let i = 1; i < ordered.length; i++) {
     assert(workflow.indexOf(`- name: ${ordered[i-1]}`) < workflow.indexOf(`- name: ${ordered[i]}`));
@@ -686,9 +894,9 @@ async function tests() {
     assert(source.includes(`GIT_CONFIG_VALUE_1: \${{ steps.${authStep}.outputs.git_header }}`));
     assert(!source.includes("GITHUB_ENV") && !source.includes("git config"));
   }
-  assert.equal((workflow.match(/persist-credentials: false/g) || []).length, 2);
+  assert.equal((workflow.match(/persist-credentials: false/g) || []).length, 3);
   assert(!/uses: .*\/trellis-(release-pr|publish|tag)@/.test(workflow));
-  assert(step("Tag approved release").includes("if: steps.select.outputs.publish_sha != ''"));
+  assert(step("Tag approved release").includes("if: steps.reserve.outcome == 'success'"));
   assert(!step("Tag approved release").includes("always()"), "Failed publication must skip tags");
   assert(step("Publish Hex members").includes("inputs.release_mode != 'git_only'"));
   assert(step("Prepare release PR").includes("if: steps.gate.outputs.prepare == 'true'"));
