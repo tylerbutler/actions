@@ -19,8 +19,12 @@ for required in ("Reruns may sign again", "Trellis owns", "id-token: write",
                  "no custom receipt chain"):
     assert required in new_docs, required
 for obsolete in ("trellis-release-attested.yml", "actions_revision",
-                 "trellis_sbom_prototype", "_common/hex_release.py"):
+                 "trellis_sbom_prototype", "_common/hex_release.py",
+                 "_common/verify_hex_sbom.py", "_common/verify-hex-package"):
     assert obsolete not in new_docs, obsolete
+assert "licence_audit owns" in new_docs
+assert "reports an existing public" in new_docs
+assert "skipped" in new_docs and "expiry" in new_docs
 for action in ("read-gleam-workspace", "run-gleam-workspace", "gleam-publish"):
     text = Path(action, "action.yml").read_text()
     assert "Legacy" in text and "runs:" in text

@@ -438,17 +438,21 @@ approved merge SHA with `SOURCE_DATE_EPOCH=0`. Commit `manifest.toml` and ignore
 the generated document. Generation receives no Hex, publication, or preparation
 credentials.
 
-Before publication, the coordinator checks the document's root identity,
-complete locked dependency inventory, versions, and scopes. Production
-dependencies and their transitive dependencies are required; dev-only
-dependencies are optional. It checks the exported Hex tarball for the same
-document bytes, then runs the existing Trellis publisher.
+licence_audit owns the locked dependency inventory, versions, and scopes.
+Production dependencies and their transitive dependencies are required; dev-only
+dependencies are optional. The coordinator uses the Ubuntu runner's `yq` and `jq`
+to check the project/document identity and reject unsupported source bundles,
+checks the exported Hex tarball for the same document bytes with `tar`/`cmp`,
+then runs the existing Trellis publisher. It does not reconstruct the dependency
+graph or parse archives in custom Python.
 
 After a successful `trellis publish --all-untagged --report <fresh-path>`, the
 coordinator requires a `trellis.publish/1` outcome `matched` for the selected
-package/version. It downloads the public Hex tarball, checks its SHA-256 against
-both the native report and Hex metadata, requires docs availability, and compares
-its embedded SBOM with the generated snapshot.
+package/version. Trellis verifies the public checksum, native package content,
+and docs evidence. The coordinator downloads that tarball, checks its SHA-256
+against the native report, and compares its embedded SBOM with the generated
+snapshot using `tar`/`cmp`. It streams only the selected entry to stdout, without
+extracting package files into the filesystem.
 
 For SBOM publication, Trellis must be exactly `1.9.0`; its report supports Gleam
 `1.16.0`, `1.17.0`, `1.18.0`, `1.18.1`, `1.19.0`, `1.19.1`, and `1.19.2`.
@@ -467,8 +471,9 @@ Concurrent identical uploads or later registry replacements cannot be excluded.
 The isolated signer has no product checkout, Hex key, preparation App
 credentials, or publication token. Standard `actions/upload-artifact` and
 `actions/download-artifact` transfer only the original SBOM, by artifact ID.
-The signer checks its digest, downloads Hex again, and rechecks the package digest
-and embedded SBOM against the publisher's verified outputs. Signing requires
+The signer checks the SBOM digest, downloads Hex again, and checks the package
+digest against the publisher's verified outputs. Those two digests retain the
+verified subject/predicate binding without parsing the archive again. Signing requires
 `GITHUB_SHA` to equal the approved merge, so GitHub's OIDC source identity names
 that commit. Pinned `actions/attest` signs the downloaded tarball with the original
 SBOM predicate; OCI publishing and storage records are disabled.
@@ -482,27 +487,32 @@ preparation of the next PR. Non-SBOM releases skip signing and finalize normally
 
 Rerun the failed merge run at its approved SHA. **Reruns may sign again.**
 Each signing attempt repeats verification; duplicate valid attestations are
-acceptable. Trellis owns already-published content checks, publication retries,
-and tag reconciliation. The workflow has no custom receipt chain, attestation
+acceptable. Trellis owns publication retries and tag reconciliation.
+The workflow has no custom receipt chain, attestation
 lookup, job-history protocol, or exactly-once publication/signing guarantee.
-Use “Re-run all jobs” when a transfer artifact has expired or is missing; a full
-retry regenerates the SBOM and lets Trellis reconcile against Hex. A different
-SBOM, package, tag, or release asset still requires investigation.
+Rerun failed signing/finalization jobs while the successful publisher's outputs
+and transfer artifact remain available. Trellis 1.9.0 reports an existing public
+version as `skipped`, not `matched`: rerunning the publisher after a successful
+upload therefore stops signing, including after “Re-run all jobs” or artifact
+expiry. Do not republish or weaken the `matched` gate to work around that limit.
+Read-only verification of existing packages is requested in
+[tylerbutler/trellis#241](https://github.com/tylerbutler/trellis/issues/241).
+A different SBOM, package, tag, or release asset still requires investigation.
 
-Archive limits are inclusive: 1 MiB Hex metadata/native report, 16 MiB SBOM and
-Hex tarball, and 128 MiB fully decompressed contents. The helper does not extract
-tar files into the checkout. Each registry object has at most three reads,
-two seconds between reads, a ten-second connection timeout, and a thirty-second
-request timeout. Registry requests require HTTPS and do not follow redirects.
-The standard artifact actions handle cross-job transfers.
+Read limits are inclusive: 1 MiB native report and 16 MiB SBOM/Hex tarball.
+The published-SBOM `tar`/`cmp` pipeline has a thirty-second timeout instead of
+a custom decompression parser. Each curl download allows two retries with
+two seconds between retries, a ten-second connection timeout, and a
+thirty-second request timeout. Registry requests require HTTPS, carry no
+credentials, and do not follow redirects. Standard artifact actions handle
+cross-job transfers.
 
-The SHA-pinned internal `_common/verify-hex-package` action runs the single
-`_common/verify_hex_sbom.py` helper in both publisher and signer. It performs only
-bounded, unauthenticated registry reads and in-memory archive inspection.
-The custom recovery framework, dormant verifier gate, separate public workflow,
-and historical state-machine prototype have been removed.
+There is no feature-specific Python, custom archive parser, internal verifier
+action, or recovery framework. Native SBOM preparation is requested in
+[tylerbutler/trellis#240](https://github.com/tylerbutler/trellis/issues/240);
+neither upstream request blocks this workflow implementation.
 
-Local tests exercise the real helper and extracted workflow gates with controlled
+Local tests exercise the actual workflow commands and gates with controlled
 transports. They do not establish hosted OIDC issuance, reusable-caller permission
 ceilings, or a successful live release. Qualify those before consumer rollout.
 

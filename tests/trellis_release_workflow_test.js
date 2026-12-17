@@ -84,10 +84,6 @@ function step(name) {
 }
 
 function shell(name) {
-  if (name === "Verify published Hex package checksums") {
-    return fs.readFileSync("_common/verify-hex-package/action.yml", "utf8")
-      .match(/^\s+run: (.+)$/m)[1];
-  }
   return step(name).split("        run: |\n")[1].split("\n")
     .map(line => line.replace(/^          /, "")).join("\n");
 }
@@ -123,111 +119,25 @@ function sbomShellTests() {
         name, version: "1.0.0", scope: ["runtime", "shared"].includes(name) ? "required" : "optional",
       }))};
     fs.writeFileSync(path.join(dir, "document.json"), JSON.stringify(document));
-    // Real nested Hex archives exercise byte comparison rather than mocking tar/cmp.
-    command("python3", ["-c", `
-import gzip, io, pathlib, tarfile
-root = pathlib.Path(".")
-data = (root / "document.json").read_bytes()
-def archive(data, output, stamp=0):
-    inner = io.BytesIO()
-    with tarfile.open(fileobj=inner, mode="w:gz") as contents:
-        entries = [("priv/shelf.cdx.json", data), ("src/shelf.gleam", b"pub fn main() { Nil }")]
-        for name, value in reversed(entries) if stamp else entries:
-            entry = tarfile.TarInfo(name)
-            entry.size = len(value)
-            entry.mtime = stamp
-            contents.addfile(entry, io.BytesIO(value))
-    payload = inner.getvalue()
-    with tarfile.open(output, mode="w") as package:
-        entries = [("VERSION", b"3"), ("contents.tar.gz", payload)]
-        for name, value in reversed(entries) if stamp else entries:
-            entry = tarfile.TarInfo(name)
-            entry.size = len(value)
-            entry.mtime = stamp
-            package.addfile(entry, io.BytesIO(value))
-archive(data, "package.tar")
-# Fractional timestamps exercise legitimate PAX metadata in both archive layers.
-archive(data, "registry.tar", 123456.25)
-archive(b"mismatched", "wrong.tar")
-
-# Explicit tar blocks allow exact limit boundaries (including post-end padding).
-def tar(entries):
-    result = io.BytesIO()
-    for name, payload, kind in entries:
-        entry = tarfile.TarInfo(name)
-        entry.type = kind
-        entry.size = len(payload) if kind == tarfile.REGTYPE else 0
-        entry.linkname = "priv/shelf.cdx.json" if kind in (tarfile.SYMTYPE, tarfile.LNKTYPE) else ""
-        result.write(entry.tobuf(format=tarfile.USTAR_FORMAT))
-        if kind == tarfile.REGTYPE:
-            result.write(payload)
-            result.write(b"\\0" * (-len(payload) % 512))
-    result.write(b"\\0" * 1024)
-    return result.getvalue()
-
-sbom = ("priv/shelf.cdx.json", data, tarfile.REGTYPE)
-def nested(label, entries=None, outer=None, expanded=None, compressed=None):
-    inner = tar(entries if entries is not None else [sbom])
-    if expanded is not None:
-        inner += b"\\0" * (expanded - len(inner))
-    payload = compressed if compressed is not None else gzip.compress(inner, mtime=0)
-    content = ("contents.tar.gz", payload, tarfile.REGTYPE)
-    (root / f"{label}.tar").write_bytes(tar(outer(content) if outer else [content]))
-
-nested("missing-sbom", [])
-nested("changed-sbom", [(sbom[0], data + b" ", tarfile.REGTYPE)])
-nested("duplicate-sbom", [sbom, sbom])
-nested("alias-sbom", [sbom, ("./priv/shelf.cdx.json", data, tarfile.REGTYPE)])
-nested("parent-alias", [sbom, ("priv/../priv/shelf.cdx.json", data, tarfile.REGTYPE)])
-nested("absolute-path", [("/priv/shelf.cdx.json", data, tarfile.REGTYPE)])
-nested("duplicate-other", [sbom, ("other", b"x", tarfile.REGTYPE), ("other", b"y", tarfile.REGTYPE)])
-nested("duplicate-contents", outer=lambda c: [c, c])
-nested("alias-contents", outer=lambda c: [c, ("./contents.tar.gz", c[1], tarfile.REGTYPE)])
-nested("missing-contents", outer=lambda c: [])
-for label, kind in [("symlink", tarfile.SYMTYPE), ("hardlink", tarfile.LNKTYPE),
-                    ("directory", tarfile.DIRTYPE), ("fifo", tarfile.FIFOTYPE),
-                    ("device", tarfile.CHRTYPE)]:
-    nested(label, [sbom, ("other", b"", kind)])
-    nested(f"outer-{label}", outer=lambda c, kind=kind: [c, ("other", b"", kind)])
-nested("truncated-gzip", compressed=gzip.compress(tar([sbom]), mtime=0)[:-5])
-corrupt = bytearray(gzip.compress(tar([sbom]), mtime=0))
-corrupt[-8] ^= 1
-nested("bad-gzip-crc", compressed=bytes(corrupt))
-nested("not-gzip", compressed=b"not gzip")
-nested("trailing-inner", compressed=gzip.compress(tar([sbom]) + tar([sbom]), mtime=0))
-nested("truncated-member", compressed=gzip.compress(tar([sbom])[:520], mtime=0))
-for label, header in [("truncated-header", b"bad"), ("invalid-header", b"x" * 512)]:
-    nested(f"inner-{label}", compressed=gzip.compress(tar([sbom])[:-1024] + header, mtime=0))
-    content = ("contents.tar.gz", gzip.compress(tar([sbom]), mtime=0), tarfile.REGTYPE)
-    (root / f"outer-{label}.tar").write_bytes(tar([content])[:-1024] + header)
-(root / "malformed-tar.tar").write_bytes(b"not a tar")
-(root / "trailing-outer.tar").write_bytes((root / "registry.tar").read_bytes() + b"unexpected")
-for delta, label in [(0, "at"), (1, "over")]:
-    size = 16 * 1024 * 1024 + delta
-    snapshot = data + b" " * (size - len(data))
-    (root / f"snapshot-{label}.json").write_bytes(snapshot)
-    nested(f"sbom-{label}", [(sbom[0], snapshot, tarfile.REGTYPE)])
-    nested(f"unpacked-{label}", expanded=128 * 1024 * 1024 + delta)
-    package = root / f"package-{label}.tar"
-    package.write_bytes((root / "registry.tar").read_bytes())
-    with package.open("ab") as output:
-        output.truncate(size)
-`]);
-    command("python3", ["-c", `
-import pathlib, sys, tarfile
-sys.path.insert(0, ${JSON.stringify(path.resolve("_common"))})
-from verify_hex_sbom import verify_archive
-root = pathlib.Path(".")
-positive = {"package.tar", "registry.tar", "package-at.tar", "unpacked-at.tar", "sbom-at.tar"}
-for package in root.glob("*.tar"):
-    sbom = root / ("snapshot-at.json" if package.name == "sbom-at.tar" else "document.json")
-    try:
-        verify_archive(package.read_bytes(), "shelf", sbom.read_bytes())
-    except (ValueError, tarfile.TarError, EOFError, OSError):
-        assert package.name not in positive, package.name
-    else:
-        assert package.name in positive, package.name
-`]);
+    // Exercise native tar/cmp against real nested archives, without another archive parser.
+    const contents = path.join(dir, "contents"), outer = path.join(dir, "outer");
+    fs.mkdirSync(path.join(contents, "priv"), {recursive: true});
+    fs.mkdirSync(outer);
+    const pack = (filename, sbom = JSON.stringify(document)) => {
+      fs.writeFileSync(path.join(contents, "priv", "shelf.cdx.json"), sbom);
+      command("tar", ["-czf", path.join(outer, "contents.tar.gz"), "-C", contents, "priv/shelf.cdx.json"]);
+      command("tar", ["-cf", filename, "-C", outer, "contents.tar.gz"]);
+    };
+    pack("package.tar");
+    pack("wrong.tar", "mismatched");
+    pack("registry.tar");
+    // Outer padding can differ while retaining the exact same embedded SBOM.
+    fs.appendFileSync(path.join(dir, "registry.tar"), Buffer.alloc(512));
+    fs.writeFileSync(path.join(dir, "malformed.tar"), "not a tar");
+    for (const [label, size] of [["at", 16777216], ["over", 16777217]]) {
+      fs.copyFileSync(path.join(dir, "registry.tar"), path.join(dir, `package-${label}.tar`));
+      fs.truncateSync(path.join(dir, `package-${label}.tar`), size);
+    }
     const nativeDir = path.join(dir, "licence_audit-v0.15.0-x86_64-linux-glibc");
     fs.mkdirSync(nativeDir);
     fs.writeFileSync(path.join(nativeDir, "licence_audit"),
@@ -260,32 +170,19 @@ if (name === "git") {
   if (env.TEST_CHANGE_HEAD) cp.execFileSync(env.TEST_GIT, ["checkout", "--detach", env.TEST_CHANGE_HEAD]);
 } else if (name === "curl") {
   const url = args.find(arg => arg.startsWith("https://")), target = args[args.indexOf("-o")+1];
-  if (url.startsWith("https://hex.pm/api/")) {
-    const countPath = path.join(root, "metadata-reads");
-    const count = fs.existsSync(countPath) ? Number(fs.readFileSync(countPath, "utf8")) : 0;
-    fs.writeFileSync(countPath, String(count + 1));
-    if (env.TEST_METADATA_RETRY && count === 0) process.exit(22);
-    copy(env.TEST_METADATA || "metadata.json", target);
-    if (env.TEST_DOCS_RETRY && count === 0) {
-      const metadata = JSON.parse(fs.readFileSync(target, "utf8"));
-      fs.writeFileSync(target, JSON.stringify({...metadata, has_docs:false}));
-    }
-  }
-  else if (url.startsWith("https://repo.hex.pm/")) {
-    const countPath = path.join(root, "tarball-reads");
-    const count = fs.existsSync(countPath) ? Number(fs.readFileSync(countPath, "utf8")) : 0;
-    fs.writeFileSync(countPath, String(count + 1));
-    if (env.TEST_TARBALL_FAIL || (env.TEST_TARBALL_RETRY && count === 0)) process.exit(22);
+  if (url.startsWith("https://repo.hex.pm/")) {
     copy(env.TEST_HEX || "package.tar", target);
   }
   else copy(path.basename(url), target);
 } else if (name === "trellis") {
   if (args[0] === "publish") {
-    if (!fs.existsSync(path.join(root, "published"))) fs.writeFileSync(path.join(root, "published"), "1");
+    const existing = fs.existsSync(path.join(root, "published"));
+    if (!existing) fs.writeFileSync(path.join(root, "published"), "1");
     if (args.includes("--report")) {
       const digest = require("node:crypto").createHash("sha256").update(fs.readFileSync(path.join(root, "registry.tar"))).digest("hex");
       fs.writeFileSync(args[args.indexOf("--report") + 1], JSON.stringify({schema:"trellis.publish/1",
-        packages:[{package:"shelf",version:"1.0.0",outcome:"matched",sha256:digest}]}));
+        packages:[{package:"shelf",version:"1.0.0",outcome:existing ? "skipped" : "matched",
+          ...(existing ? {} : {sha256:digest})}]}));
     }
   } else if (args[0] === "tag") {
     const found = cp.spawnSync(env.TEST_GIT, ["rev-parse","--verify","refs/tags/shelf-v1.0.0"], {stdio:"ignore"});
@@ -309,7 +206,6 @@ if (name === "git") {
     const output = path.join(dir, "output"), commands = path.join(dir, "commands");
     const env = {...process.env, PATH: `${bin}:${process.env.PATH}`, TEST_ROOT: dir, TEST_GIT: git,
       RUNNER_TEMP: dir, GITHUB_OUTPUT: output, GITHUB_PATH: path.join(dir, "tool-path"),
-      GITHUB_ACTION_PATH: path.resolve("_common/verify-hex-package"),
       RELEASE_SHA: sha, SBOM_PACKAGE: "shelf", SBOM_VERSION: "1.0.0", SBOM_PATH: "priv/shelf.cdx.json",
       SBOM_ASSET: "shelf-v1.0.0.cdx.json", SBOM_TAG: "shelf-v1.0.0", LICENCE_AUDIT_VERSION: "0.15.0",
       SOURCE_DATE_EPOCH: "0"};
@@ -359,39 +255,56 @@ if (name === "git") {
     execute("Generate and verify package SBOM", {TEST_EXPORT: "package-over.tar"}, 1);
     fs.writeFileSync(path.join(dir, "trellis.toml"), "");
     const adapter = execute("Generate and verify package SBOM", {}, 1);
-    assert.match(adapter.stderr, /separate SBOM qualification/);
+    assert.match(adapter.stdout, /separate SBOM qualification/);
     fs.unlinkSync(path.join(dir, "trellis.toml"));
+    // Both table syntax and inline TOML must reject source bundles before generation/publication.
+    const project = fs.readFileSync(path.join(dir, "gleam.toml"), "utf8");
+    for (const bundle of ['[tools.trellis.publish.bundle]\ninclude=["shelf"]\n',
+      '[tools.trellis.publish]\nbundle={include=["shelf"]}\n']) {
+      fs.writeFileSync(path.join(dir, "gleam.toml"), project + bundle);
+      command(git, ["add", "gleam.toml"]);
+      command(git, ["commit", "-qm", "bundle"]);
+      const before = calls().length;
+      const rejected = execute("Generate and verify package SBOM", {
+        RELEASE_SHA: command(git, ["rev-parse", "HEAD"]),
+      }, 1);
+      assert.match(rejected.stdout, /not use a source bundle/);
+      assert(!calls().slice(before).some(c => ["licence_audit", "trellis"].includes(c.name)));
+    }
+    command(git, ["checkout", "--detach", sha]);
     for (const bad of [
       {...document, specVersion: "1.5"},
       {...document, metadata: {component: {name: "other", version: "1.0.0"}}},
-      {...document, components: document.components.slice(1)},
-      {...document, components: document.components.map(c => ({...c, scope: "required"}))},
+      {...document, metadata: {component: {name: "shelf", version: "2.0.0"}}},
     ]) {
       fs.writeFileSync(path.join(dir, "document.json"), JSON.stringify(bad));
       execute("Generate and verify package SBOM", {}, 1);
     }
     fs.writeFileSync(path.join(dir, "document.json"), JSON.stringify(document).padEnd(16 * 1024 * 1024 + 1));
-    const oversized = execute("Generate and verify package SBOM", {}, 1);
-    assert.match(oversized.stderr, /SBOM exceeds read limit/);
+    execute("Generate and verify package SBOM", {}, 1);
+    const atLimit = JSON.stringify(document).padEnd(16 * 1024 * 1024);
+    fs.writeFileSync(path.join(dir, "document.json"), atLimit);
+    pack("sbom-at.tar", atLimit);
+    execute("Generate and verify package SBOM", {TEST_EXPORT: "sbom-at.tar"});
     fs.writeFileSync(path.join(dir, "document.json"), JSON.stringify(document));
     execute("Generate and verify package SBOM");
     env.SBOM_SNAPSHOT = fs.readFileSync(output, "utf8").trim().split("\n").at(-1).slice("snapshot=".length);
     assert.equal(fs.readFileSync(env.SBOM_SNAPSHOT, "utf8"), JSON.stringify(document));
     const sha256 = bytes => require("node:crypto").createHash("sha256").update(bytes).digest("hex");
     const registryBytes = fs.readFileSync(path.join(dir, "registry.tar"));
-    const metadata = {
-      version: "1.0.0", package_url: "https://hex.pm/api/packages/shelf",
-      url: "https://hex.pm/api/packages/shelf/releases/1.0.0",
-      has_docs: true, checksum: sha256(registryBytes),
+    const reportFor = (filename = "registry.tar", change = {}) => {
+      const report = {schema: "trellis.publish/1", packages: [{
+        package: "shelf", version: "1.0.0", outcome: "matched",
+        sha256: sha256(fs.readFileSync(path.join(dir, filename))), ...change,
+      }]};
+      const target = path.join(dir, "report.json");
+      fs.writeFileSync(target, JSON.stringify(report));
+      return target;
     };
+    env.TRELLIS_REPORT = reportFor();
     const startChecksums = calls().length;
     const verify = (extra = {}, expected = 0) => {
       const filename = extra.TEST_HEX || "registry.tar";
-      fs.writeFileSync(path.join(dir, "metadata.json"), JSON.stringify({
-        ...metadata, checksum: sha256(fs.readFileSync(path.join(dir, filename))),
-      }));
-      fs.writeFileSync(path.join(dir, "metadata-reads"), "0");
-      fs.writeFileSync(path.join(dir, "tarball-reads"), "0");
       fs.writeFileSync(output, "");
       const result = execute("Verify published Hex package checksums", {TEST_HEX: filename, ...extra}, expected);
       if (expected !== 0) {
@@ -400,82 +313,60 @@ if (name === "git") {
       }
       const verified = Object.fromEntries(fs.readFileSync(output, "utf8").trim().split("\n")
         .map(line => [line.slice(0, line.indexOf("=")), line.slice(line.indexOf("=") + 1)]));
-      assert.deepEqual(Object.keys(verified).sort(), ["hex_path", "hex_sha256", "sbom_sha256"]);
+      assert.deepEqual(Object.keys(verified).sort(), ["hex_sha256", "sbom_sha256"]);
       assert.equal(verified.hex_sha256, sha256(fs.readFileSync(path.join(dir, filename))));
       assert.equal(verified.sbom_sha256, sha256(fs.readFileSync(extra.SBOM_SNAPSHOT || env.SBOM_SNAPSHOT)));
-      assert(path.isAbsolute(verified.hex_path) && verified.hex_path.startsWith(`${dir}${path.sep}`));
-      assert.deepEqual(fs.readFileSync(verified.hex_path), fs.readFileSync(path.join(dir, filename)));
       return verified;
     };
     const verified = verify();
     env.SBOM_SHA256 = verified.sbom_sha256;
-    verify({EXPECTED_HEX_SHA256: verified.hex_sha256, EXPECTED_SBOM_SHA256: verified.sbom_sha256});
-    for (const extra of [{EXPECTED_HEX_SHA256: ""}, {EXPECTED_HEX_SHA256: "0".repeat(64)},
-      {EXPECTED_SBOM_SHA256: ""}, {EXPECTED_SBOM_SHA256: "0".repeat(64)}]) verify(extra, 1);
     assert.notEqual(verified.hex_sha256, sha256(fs.readFileSync(path.join(dir, "package.tar"))));
-    assert.deepEqual(fs.readFileSync(verified.hex_path), registryBytes);
-    const headerFailures = [];
-    for (const layer of ["inner", "outer"]) {
-      for (const kind of ["truncated-header", "invalid-header"]) {
-        const label = `${layer}-${kind}`;
-        try {
-          const rejected = verify({TEST_HEX: `${label}.tar`}, 1);
-          assert.match(rejected.stderr, /Invalid or truncated Hex archive header/);
-        } catch (error) {
-          headerFailures.push(`${label}: ${error.message}`);
-        }
-      }
+    for (const filename of ["wrong.tar", "malformed.tar", "package-over.tar"]) {
+      verify({TEST_HEX: filename, TRELLIS_REPORT: reportFor(filename)}, 1);
     }
-    assert.deepEqual(headerFailures, [], "Every corrupt post-member header must fail without verified outputs");
-    for (const label of ["missing-sbom", "changed-sbom", "duplicate-sbom", "alias-sbom",
-      "parent-alias", "absolute-path", "duplicate-other", "duplicate-contents", "alias-contents",
-      "missing-contents", "truncated-gzip", "bad-gzip-crc", "not-gzip", "trailing-inner",
-      "truncated-member", "malformed-tar", "trailing-outer", "sbom-over", "unpacked-over",
-      "package-over", ...["symlink", "hardlink", "directory", "fifo", "device"]
-        .flatMap(kind => [kind, `outer-${kind}`])]) {
-      verify({TEST_HEX: `${label}.tar`}, 1);
-    }
-    for (const label of ["package-at", "unpacked-at"]) verify({TEST_HEX: `${label}.tar`});
-    verify({TEST_HEX: "sbom-at.tar", SBOM_SNAPSHOT: path.join(dir, "snapshot-at.json")});
-    verify({SBOM_SNAPSHOT: path.join(dir, "snapshot-over.json")}, 1);
+    verify({TEST_HEX: "package-at.tar", TRELLIS_REPORT: reportFor("package-at.tar")});
+    reportFor();
+    verify({TEST_HEX: "wrong.tar"}, 1);
     verify({SBOM_SNAPSHOT: path.join(dir, "absent.json")}, 1);
-    for (const extra of [{SBOM_PACKAGE: "../shelf"}, {SBOM_VERSION: "1.0.0/other"},
-      {SBOM_PATH: "../priv/shelf.cdx.json"}]) verify(extra, 1);
-    const badMetadata = [
-      "{", "null", "[]", "{}", JSON.stringify({...metadata, checksum: "0".repeat(64)}),
-      JSON.stringify({...metadata, checksum: "not-sha256"}),
-      JSON.stringify({...metadata, version: "2.0.0"}),
-      JSON.stringify({...metadata, package_url: "https://hex.pm/api/packages/other"}),
-      JSON.stringify({...metadata, url: "https://hex.pm/api/packages/shelf/releases/2.0.0"}),
-      JSON.stringify({...metadata, has_docs: "true"}),
-      JSON.stringify({...metadata, checksum: undefined}),
-    ];
-    for (const contents of badMetadata) {
-      fs.writeFileSync(path.join(dir, "bad-metadata.json"), contents);
-      verify({TEST_METADATA: "bad-metadata.json"}, 1);
-      assert.equal(fs.readFileSync(path.join(dir, "metadata-reads"), "utf8"), "1");
+    for (const outcome of ["skipped", "staged", "blocked", "failed", "unknown", ""]) {
+      verify({TRELLIS_REPORT: reportFor("registry.tar", {outcome})}, 1);
     }
-    const metadataJson = JSON.stringify(metadata);
+    for (const change of [{version: "2.0.0"}, {package: "other"}, {sha256: "0".repeat(64)},
+      {sha256: ""}, {sha256: null}, {sha256: "bad\ninjection=1"}]) {
+      verify({TRELLIS_REPORT: reportFor("registry.tar", change)}, 1);
+    }
+    const nativeReport = fs.readFileSync(reportFor(), "utf8");
+    for (const contents of ["{", "null", "[]", "{}", nativeReport.replace("publish/1", "publish/2"),
+      nativeReport + nativeReport, JSON.stringify({schema: "trellis.publish/1", packages:
+        [...JSON.parse(nativeReport).packages, ...JSON.parse(nativeReport).packages]})]) {
+      fs.writeFileSync(env.TRELLIS_REPORT, contents);
+      verify({}, 1);
+    }
     for (const delta of [0, 1]) {
-      fs.writeFileSync(path.join(dir, "sized-metadata.json"),
-        metadataJson.padEnd(1024 * 1024 + delta, " "));
-      verify({TEST_METADATA: "sized-metadata.json"}, delta);
+      fs.writeFileSync(env.TRELLIS_REPORT, nativeReport.padEnd(1024 * 1024 + delta));
+      verify({}, delta);
     }
-    fs.writeFileSync(path.join(dir, "no-docs.json"), JSON.stringify({...metadata, has_docs: false}));
-    verify({TEST_METADATA: "no-docs.json"}, 1);
-    assert.equal(fs.readFileSync(path.join(dir, "metadata-reads"), "utf8"), "3");
-    for (const extra of [{TEST_DOCS_RETRY: "1"}, {TEST_METADATA_RETRY: "1"}]) {
-      verify(extra);
-      assert.equal(fs.readFileSync(path.join(dir, "metadata-reads"), "utf8"), "2");
-    }
-    verify({TEST_TARBALL_RETRY: "1"});
-    assert.equal(fs.readFileSync(path.join(dir, "tarball-reads"), "utf8"), "2");
-    verify({TEST_TARBALL_FAIL: "1"}, 1);
-    assert.equal(fs.readFileSync(path.join(dir, "tarball-reads"), "utf8"), "3");
-    assert.equal(fs.readFileSync(path.join(dir, "metadata-reads"), "utf8"), "1");
-    const beforeUnavailable = calls().length;
+    reportFor();
     verify({TEST_FAIL: "curl"}, 1);
-    assert.equal(calls().length - beforeUnavailable, 3, "Unavailable metadata has three bounded reads");
+    const signer = (extra = {}, expected = 0) => {
+      fs.writeFileSync(output, "");
+      const result = execute("Reverify published Hex package", {
+        TEST_HEX: "registry.tar", EXPECTED_HEX_SHA256: verified.hex_sha256,
+        EXPECTED_SBOM_SHA256: verified.sbom_sha256, ...extra,
+      }, expected);
+      if (expected !== 0) {
+        assert.equal(fs.readFileSync(output, "utf8"), "", "Failure must not emit a subject path");
+      } else {
+        const subject = fs.readFileSync(output, "utf8").trim().slice("hex_path=".length);
+        assert.deepEqual(fs.readFileSync(subject), registryBytes);
+      }
+      return result;
+    };
+    signer();
+    for (const extra of [{TEST_HEX: "wrong.tar"}, {TEST_FAIL: "curl"},
+      {EXPECTED_HEX_SHA256: ""}, {EXPECTED_HEX_SHA256: "0".repeat(64)},
+      {EXPECTED_SBOM_SHA256: ""}, {EXPECTED_SBOM_SHA256: "0".repeat(64)},
+      {SBOM_SNAPSHOT: path.join(dir, "absent.json")}]) signer(extra, 1);
     const checksumCalls = calls().slice(startChecksums);
     assert(checksumCalls.every(c => c.name === "curl" && c.secrets.length === 0),
       "Verification must only perform unauthenticated registry reads");
@@ -483,10 +374,9 @@ if (name === "git") {
       assert.equal(call.args[0], "--disable", "curl config must not override read-only bounded requests");
       for (const [option, value] of [["--connect-timeout", "10"], ["--max-time", "30"],
         ["--proto", "=https"]]) assert.equal(call.args[call.args.indexOf(option) + 1], value);
-      assert(!call.args.includes("--location") && !call.args.includes("--retry"));
-      const isMetadata = call.args.some(arg => arg.startsWith("https://hex.pm/api/"));
-      assert.equal(call.args[call.args.indexOf("--max-filesize") + 1],
-        String((isMetadata ? 1 : 16) * 1024 * 1024));
+      assert(!call.args.includes("--location"));
+      assert.equal(call.args[call.args.indexOf("--retry") + 1], "2");
+      assert.equal(call.args[call.args.indexOf("--max-filesize") + 1], "16777216");
     }
     const generation = calls().filter(c => ["gleam", "licence_audit"].includes(c.name));
     assert(generation.every(c => c.secrets.length === 0), "Generation must not receive release secrets");
@@ -503,23 +393,25 @@ if (name === "git") {
     const report = fs.readFileSync(output, "utf8").trim().split("\n")
       .findLast(line => line.startsWith("report=")).slice("report=".length);
     verify({TRELLIS_REPORT: report});
-    const nativeReport = JSON.parse(fs.readFileSync(report, "utf8"));
-    fs.writeFileSync(report, JSON.stringify({...nativeReport,
-      packages: [{...nativeReport.packages[0], sha256: "0".repeat(64)}]}));
+    const publishedReport = JSON.parse(fs.readFileSync(report, "utf8"));
+    fs.writeFileSync(report, JSON.stringify({...publishedReport,
+      packages: [{...publishedReport.packages[0], sha256: "0".repeat(64)}]}));
     verify({TRELLIS_REPORT: report}, 1);
-    fs.writeFileSync(report, JSON.stringify(nativeReport));
+    fs.writeFileSync(report, JSON.stringify(publishedReport));
     verify({TEST_HEX: "wrong.tar"}, 1);
     verify({TEST_FAIL: "curl"}, 1);
     command(git, ["tag", "shelf-v1.0.0"]);
     const asset = path.join(assets, env.SBOM_ASSET);
     execute("Reconcile GitHub Release SBOM", {GH_TOKEN: "fake-publish", TEST_UPLOAD_FAIL: "true"}, 1);
     assert(!fs.existsSync(asset));
-    // Recovery invokes the CLI again, but its published-version check skips republishing.
+    // Native publication owns retries; only a new matched report may resume signing.
     publishRun();
     assert.equal(fs.readFileSync(path.join(dir, "published"), "utf8"), "1");
-    execute("Generate and verify package SBOM");
-    verify();
-    verify({EXPECTED_HEX_SHA256: verified.hex_sha256, EXPECTED_SBOM_SHA256: verified.sbom_sha256});
+    const retryReport = fs.readFileSync(output, "utf8").trim().split("\n")
+      .findLast(line => line.startsWith("report=")).slice("report=".length);
+    verify({TRELLIS_REPORT: retryReport}, 1);
+    // Failed signing/finalization can reuse the successful publisher's retained digests/artifact.
+    signer();
     execute("Reconcile GitHub Release SBOM", {GH_TOKEN: "fake-publish"});
     assert.deepEqual(fs.readFileSync(asset), fs.readFileSync(env.SBOM_SNAPSHOT));
     const uploads = calls().filter(c => c.name === "gh" && c.args[1] === "upload").length;
@@ -963,8 +855,10 @@ async function tests() {
   sbomShellTests();
   const checksumStep = step("Verify published Hex package checksums");
   assert(checksumStep.includes("if: steps.select.outputs.publish_sha != '' && inputs.sbom_package != ''"));
-  assert.match(checksumStep, /uses: tylerbutler\/actions\/_common\/verify-hex-package@[0-9a-f]{40}/);
-  assert(!checksumStep.includes("run:"), "Checksum verification belongs in the external helper");
+  assert(checksumStep.includes("sha256sum --check --strict -"));
+  assert(checksumStep.includes("cmp") && checksumStep.includes("timeout 30s"));
+  assert(!workflow.includes("python") && !workflow.includes("verify-hex-package"),
+    "SBOM integration uses native tools, not feature-specific Python or a custom verifier action");
   assert.equal((workflow.match(/^\s*id-token: write/gm) || []).length, 1);
   assert.equal((workflow.match(/^\s*attestations: write/gm) || []).length, 1);
   assert(!checksumStep.includes("secrets.") && !checksumStep.includes("steps.app.") &&

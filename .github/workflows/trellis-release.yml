@@ -136,7 +136,6 @@ jobs:
       generate_sbom: ${{ steps.generate_sbom.outcome }}
       hex_sbom: ${{ steps.hex_checksums.outcome }}
       sbom_version: ${{ steps.sbom.outputs.version }}
-      sbom_path: ${{ steps.sbom.outputs.path }}
       sbom_tag: ${{ steps.sbom.outputs.tag }}
       sbom_asset: ${{ steps.sbom.outputs.asset }}
       sbom_sha256: ${{ steps.hex_checksums.outputs.sbom_sha256 }}
@@ -558,44 +557,27 @@ jobs:
           test "$(git rev-parse HEAD)" = "$RELEASE_SHA"
           git ls-files --error-unmatch gleam.toml manifest.toml
           git diff --exit-code HEAD
+          if [[ -e trellis.toml ]]; then
+            echo "::error::Manifest adapters require separate SBOM qualification"
+            exit 1
+          fi
+          if ! yq -p=toml -o=json '.' gleam.toml |
+            jq -e --arg name "$SBOM_PACKAGE" --arg version "$SBOM_VERSION" '
+              .name == $name and .version == $version
+              and .tools.trellis.publish.bundle == null
+            ' > /dev/null; then
+            echo "::error::Root manifest must match the selected SBOM package/version and not use a source bundle"
+            exit 1
+          fi
           gleam deps download
           git diff --exit-code HEAD
           mkdir -p priv
           licence_audit sbom --reproducible --output="$SBOM_PATH"
-          python3 - <<'PY'
-          import json, os, tomllib
-          from pathlib import Path
-          if Path(os.environ["SBOM_PATH"]).stat().st_size > 16 * 1024 * 1024:
-              raise ValueError("SBOM exceeds read limit")
-          document = json.loads(Path(os.environ["SBOM_PATH"]).read_text())
-          manifest = tomllib.loads(Path("manifest.toml").read_text())
-          project = tomllib.loads(Path("gleam.toml").read_text())
-          if Path("trellis.toml").exists() or project.get("tools", {}).get("trellis", {}).get("publish", {}).get("bundle"):
-              raise ValueError("Manifest adapters and source bundles require separate SBOM qualification")
-          name, version = os.environ["SBOM_PACKAGE"], os.environ["SBOM_VERSION"]
-          if project.get("name") != name or project.get("version") != version:
-              raise ValueError("SBOM package does not match the approved manifest")
-          if document.get("bomFormat") != "CycloneDX" or document.get("specVersion") != "1.6":
-              raise ValueError("Expected CycloneDX 1.6")
-          root = document.get("metadata", {}).get("component", {})
-          if root.get("name") != name or root.get("version") != version:
-              raise ValueError("SBOM root identity mismatch")
-          locked = {p["name"]: p for p in manifest["packages"]}
-          components = document.get("components", [])
-          if len(components) != len(locked) or {p["name"] for p in components} != set(locked):
-              raise ValueError("SBOM must include the complete lock inventory")
-          required, pending = set(), list(project.get("dependencies", {}))
-          while pending:
-              dependency = pending.pop()
-              if dependency not in required:
-                  required.add(dependency)
-                  pending.extend(locked[dependency].get("requirements", []))
-          for component in components:
-              package = locked[component["name"]]
-              scope = "required" if component["name"] in required else "optional"
-              if component.get("version") != package["version"] or component.get("scope") != scope:
-                  raise ValueError("SBOM locked version or dependency scope mismatch")
-          PY
+          test "$(wc -c < "$SBOM_PATH")" -le 16777216
+          jq -e --arg name "$SBOM_PACKAGE" --arg version "$SBOM_VERSION" '
+            .bomFormat == "CycloneDX" and .specVersion == "1.6"
+            and .metadata.component.name == $name and .metadata.component.version == $version
+          ' "$SBOM_PATH" > /dev/null
           gleam export hex-tarball
           test "$(wc -c < "build/${SBOM_PACKAGE}-${SBOM_VERSION}.tar")" -le 16777216
           tar -xOf "build/${SBOM_PACKAGE}-${SBOM_VERSION}.tar" contents.tar.gz |
@@ -630,13 +612,36 @@ jobs:
       - name: Verify published Hex package checksums
         id: hex_checksums
         if: steps.select.outputs.publish_sha != '' && inputs.sbom_package != ''
-        uses: tylerbutler/actions/_common/verify-hex-package@413d0182fc6f408007f6e5379bc75a50e7a47810 # ratchet:tylerbutler/actions/_common/verify-hex-package@main
+        shell: bash
         env:
           SBOM_PACKAGE: ${{ inputs.sbom_package }}
           SBOM_VERSION: ${{ steps.sbom.outputs.version }}
           SBOM_PATH: ${{ steps.sbom.outputs.path }}
           SBOM_SNAPSHOT: ${{ steps.generate_sbom.outputs.snapshot }}
           TRELLIS_REPORT: ${{ steps.publish.outputs.report }}
+        run: |
+          test "$(wc -c < "$TRELLIS_REPORT")" -le 1048576
+          digest=$(jq -er --arg name "$SBOM_PACKAGE" --arg version "$SBOM_VERSION" '
+            select(.schema == "trellis.publish/1") |
+            [.packages[] | select(.package == $name)] | select(length == 1) | .[0] |
+            select(.version == $version and .outcome == "matched") |
+            .sha256 | select(type == "string" and test("^[a-f0-9]{64}$"))
+          ' "$TRELLIS_REPORT")
+          [[ "$digest" =~ ^[a-f0-9]{64}$ ]]
+          directory=$(mktemp -d "$RUNNER_TEMP/hex-verified.XXXXXX")
+          export HEX_PATH="$directory/package.tar"
+          curl --disable --fail --silent --show-error --proto '=https' \
+            --connect-timeout 10 --max-time 30 --max-filesize 16777216 \
+            --retry 2 --retry-delay 2 \
+            "https://repo.hex.pm/tarballs/${SBOM_PACKAGE}-${SBOM_VERSION}.tar" -o "$HEX_PATH"
+          test "$(wc -c < "$HEX_PATH")" -le 16777216
+          echo "$digest  $HEX_PATH" | sha256sum --check --strict -
+          timeout 30s bash -e -o pipefail -c '
+            tar -xOf "$HEX_PATH" contents.tar.gz |
+              tar -xzOf - "$SBOM_PATH" | cmp "$SBOM_SNAPSHOT" -
+          '
+          echo "hex_sha256=$digest" >> "$GITHUB_OUTPUT"
+          echo "sbom_sha256=$(sha256sum "$SBOM_SNAPSHOT" | cut -d ' ' -f 1)" >> "$GITHUB_OUTPUT"
 
       - name: Transfer original SBOM
         id: sbom_artifact
@@ -670,14 +675,26 @@ jobs:
         run: test "$GITHUB_SHA" = "$RELEASE_SHA"
       - name: Reverify published Hex package
         id: verified
-        uses: tylerbutler/actions/_common/verify-hex-package@413d0182fc6f408007f6e5379bc75a50e7a47810 # ratchet:tylerbutler/actions/_common/verify-hex-package@main
+        shell: bash
         env:
           SBOM_PACKAGE: ${{ inputs.sbom_package }}
           SBOM_VERSION: ${{ needs.release.outputs.sbom_version }}
-          SBOM_PATH: ${{ needs.release.outputs.sbom_path }}
           SBOM_SNAPSHOT: ${{ runner.temp }}/trellis-sbom/${{ needs.release.outputs.sbom_asset }}
           EXPECTED_SBOM_SHA256: ${{ needs.release.outputs.sbom_sha256 }}
           EXPECTED_HEX_SHA256: ${{ needs.release.outputs.hex_sha256 }}
+        run: |
+          [[ "$EXPECTED_SBOM_SHA256" =~ ^[a-f0-9]{64}$ ]]
+          [[ "$EXPECTED_HEX_SHA256" =~ ^[a-f0-9]{64}$ ]]
+          echo "$EXPECTED_SBOM_SHA256  $SBOM_SNAPSHOT" | sha256sum --check --strict -
+          directory=$(mktemp -d "$RUNNER_TEMP/hex-subject.XXXXXX")
+          package="$directory/package.tar"
+          curl --disable --fail --silent --show-error --proto '=https' \
+            --connect-timeout 10 --max-time 30 --max-filesize 16777216 \
+            --retry 2 --retry-delay 2 \
+            "https://repo.hex.pm/tarballs/${SBOM_PACKAGE}-${SBOM_VERSION}.tar" -o "$package"
+          test "$(wc -c < "$package")" -le 16777216
+          echo "$EXPECTED_HEX_SHA256  $package" | sha256sum --check --strict -
+          echo "hex_path=$package" >> "$GITHUB_OUTPUT"
       - name: Attest verified Hex package
         uses: actions/attest@1e69f48acb82d1966a394da916b4c1698aa569d6 # ratchet:actions/attest@v4.2.2
         with:
