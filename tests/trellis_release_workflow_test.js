@@ -918,6 +918,8 @@ async function tests() {
   sbomShellTests();
   const checksumStep = step("Verify published Hex package checksums");
   assert(checksumStep.includes("if: ${{ false }}"), "A2 must stay unconditionally disabled");
+  assert.match(checksumStep, /uses: tylerbutler\/actions\/_common\/verify-hex-package@[0-9a-f]{40}/);
+  assert(!checksumStep.includes("run:"), "Checksum verification belongs in the external helper");
   assert.equal((workflow.match(/^\s*permissions:/gm) || []).length, 1);
   assert(workflow.includes("permissions:\n  contents: write\n  pull-requests: read\n  statuses: write\n"));
   assert(!/^\s*(id-token|attestations|artifact-metadata):/m.test(workflow),

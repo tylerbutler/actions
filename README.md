@@ -575,8 +575,10 @@ attachments, release behavior, and permission requirements. Use the separate
 opt-in workflow above for published-package attestation.
 
 The dormant `Verify published Hex package checksums` step remains gated by
-literal `false`. The shell harness exercises its actual inline verifier using
-offline metadata and nested tar fixtures. It hashes the exact registry download,
+literal `false` and calls the SHA-pinned internal `_common/verify-hex-package`
+composite action. Its Python helper reuses the production archive parser.
+The shell harness exercises that action with offline metadata and nested tar
+fixtures. It hashes the exact registry download,
 not the CI export; verifies Hex identity, docs, checksum, and original SBOM bytes;
 and rejects ambiguous, nonregular, oversized, or truncated archive contents.
 Its inclusive caps are 1 MiB metadata, 16 MiB package and original/embedded SBOM,
