@@ -72,6 +72,7 @@ async function run(name, options = {}) {
     addRaw: text => {summaries.push(text); return summary;},
     write: async () => {},
   };
+  options.observe?.({outputs, writes, commands});
   await new AsyncFunction("github", "context", "core", "exec", "process", "require", source)(
     {rest, paginate}, context, {setOutput: (k,v) => outputs[k] = v, info: () => {},
       setSecret: value => secrets.push(value), summary}, exec, {env}, require);
@@ -631,9 +632,39 @@ exit "$TEST_EXIT"
 }
 
 async function tests() {
+  for (const phase of ["all", "select", "publish", "prepare", "complete"]) {
+    let observed;
+    await assert.rejects(run("select", {event: "pull_request",
+      env: {RELEASE_PHASE: phase, EXPECTED_RELEASE_SHA: SHA, REQUIRE_SBOM_ATTESTATION: "true"},
+      observe: value => observed = value}), /No qualified native publication receipt/);
+    assert.deepEqual(observed, {outputs: {}, writes: [], commands: []},
+      "Production opt-in must stop before release selection, reservation or commands");
+  }
+  for (const options of [{event: "push"}, {event: "workflow_dispatch"},
+    {event: "pull_request", eventPr: pr({merged: false})},
+    {event: "pull_request", env: {EXPECTED_RELEASE_SHA: OLD}},
+    {event: "pull_request", mode: "mixed"}, {event: "pull_request", mode: "git_only"},
+    {event: "pull_request", statuses: {[SHA]: [{context: "trellis/release", state: "success"}]}}]) {
+    let observed;
+    await assert.rejects(run("select", {...options,
+      env: {...options.env, REQUIRE_SBOM_ATTESTATION: "true"}, observe: value => observed = value}),
+    /No qualified native publication receipt/);
+    assert.deepEqual(observed, {outputs: {}, writes: [], commands: []});
+  }
+  for (const outcome of ["", "failure", "skipped", "cancelled", "success"]) {
+    const blocked = await run("publication-outcome", {env: {REQUIRE_SBOM_ATTESTATION: "true",
+      ATTESTATION_OUTCOME: outcome, TAG_OUTCOME: "success", PUBLISH_OUTCOME: "success"}});
+    assert.equal(blocked.outputs.publication_state, "failed");
+    assert.equal(blocked.outputs.complete, undefined, "Prototype evidence cannot complete a production release");
+  }
   await qualifiedReleaseTests();
   for (const mode of ["hex", "mixed", "git_only"]) {
     const selected = await run("select", {event: "pull_request", mode});
+    const explicitFalse = await run("select", {event: "pull_request", mode,
+      env: {REQUIRE_SBOM_ATTESTATION: "false"}});
+    assert.deepEqual(explicitFalse.outputs, selected.outputs);
+    assert.deepEqual(explicitFalse.writes, selected.writes);
+    assert.deepEqual(explicitFalse.commands, selected.commands);
     assert.equal(selected.outputs.publish_sha, SHA);
     const completed = await run("publication-outcome", {mode,
       env: {TAG_OUTCOME: "success", PUBLISH_OUTCOME: mode === "git_only" ? "skipped" : "success"}});
@@ -835,7 +866,15 @@ async function tests() {
   sbomShellTests();
   const checksumStep = step("Verify published Hex package checksums");
   assert(checksumStep.includes("if: ${{ false }}"), "A2 must stay unconditionally disabled");
-  assert(!workflow.includes("require_sbom_attestation"), "A2 must not expose an activation switch");
+  assert.match(workflow, /require_sbom_attestation:\n        description: [^\n]+\n        type: boolean\n        default: false/);
+  for (const name of ["Select trusted release", "Record publication outcome"]) {
+    assert(step(name).includes("REQUIRE_SBOM_ATTESTATION: ${{ inputs.require_sbom_attestation }}"));
+  }
+  assert.equal((workflow.match(/^\s*permissions:/gm) || []).length, 1);
+  assert(workflow.includes("permissions:\n  contents: write\n  pull-requests: read\n  statuses: write\n"));
+  assert(!/^\s*(id-token|attestations|artifact-metadata):/m.test(workflow),
+    "Offline signer design must not raise live caller permission requirements");
+  await require("./trellis_sbom_prototype_test.js")();
   assert(!checksumStep.includes("secrets.") && !checksumStep.includes("steps.app.") &&
     !checksumStep.includes("git_header"), "A2 must not receive release credentials");
   await nativeTaggedRetryTests();

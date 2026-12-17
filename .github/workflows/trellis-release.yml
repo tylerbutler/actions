@@ -80,6 +80,10 @@ on:
         description: Root Hex package to generate and attach a CycloneDX SBOM for; empty disables
         type: string
         default: ''
+      require_sbom_attestation:
+        description: Reserved policy; true is unsupported and fails before release work (offline prototype only)
+        type: boolean
+        default: false
       licence_audit_version:
         description: Exact native licence_audit stable or prerelease version without v prefix; required with sbom_package
         type: string
@@ -141,10 +145,15 @@ jobs:
           SBOM_PACKAGE: ${{ inputs.sbom_package }}
           LICENCE_AUDIT_VERSION: ${{ inputs.licence_audit_version }}
           EXPECTED_RELEASE_SHA: ${{ inputs.release_sha }}
+          REQUIRE_SBOM_ATTESTATION: ${{ inputs.require_sbom_attestation }}
         with:
           github-token: ${{ secrets.publication_token || github.token }}
           script: |
             // script: select
+            if (process.env.REQUIRE_SBOM_ATTESTATION === "true") {
+              throw new Error("No qualified native publication receipt or production attestation wiring exists; "
+                + "require_sbom_attestation is unavailable. See tylerbutler/trellis#228.");
+            }
             const repo = context.repo;
             const base = process.env.RELEASE_BASE;
             const branch = process.env.RELEASE_BRANCH;
@@ -830,6 +839,7 @@ jobs:
           GENERATE_SBOM_OUTCOME: ${{ steps.generate_sbom.outcome }}
           HEX_SBOM_OUTCOME: ${{ steps.hex_sbom.outcome }}
           RELEASE_SBOM_OUTCOME: ${{ steps.release_sbom.outcome }}
+          REQUIRE_SBOM_ATTESTATION: ${{ inputs.require_sbom_attestation }}
         with:
           github-token: ${{ secrets.publication_token || github.token }}
           script: |
@@ -838,7 +848,8 @@ jobs:
             const publicationComplete = publishOutcome === "success"
               || (process.env.RELEASE_MODE === "git_only"
                 && (process.env.RELEASE_PHASE !== "complete" || ["", "skipped"].includes(publishOutcome)));
-            const complete = process.env.TAG_OUTCOME === "success"
+            const complete = process.env.REQUIRE_SBOM_ATTESTATION !== "true"
+              && process.env.TAG_OUTCOME === "success"
               && process.env.QUALIFICATION_OUTCOME === "success"
               && (!process.env.PACKAGE_ARTIFACT || process.env.ASSEMBLY_OUTCOME === "success")
               && publicationComplete
@@ -849,6 +860,9 @@ jobs:
               ["Trellis publish", process.env.PUBLISH_OUTCOME],
               ["Trellis tag", process.env.TAG_OUTCOME],
             ];
+            if (process.env.REQUIRE_SBOM_ATTESTATION === "true") {
+              outcomes.push(["Required SBOM attestation", "unsupported (offline prototype only)"]);
+            }
             if (process.env.PACKAGE_ARTIFACT) outcomes.push(["Qualified package assembly", process.env.ASSEMBLY_OUTCOME]);
             if (process.env.SBOM_PACKAGE) outcomes.push(
               ["Package SBOM", process.env.GENERATE_SBOM_OUTCOME],

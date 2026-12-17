@@ -442,6 +442,63 @@ on Hex and reconciles existing tags; the asset step accepts an identical asset
 without another upload. A mismatch with an existing Hex document or release
 asset requires investigation rather than replacement.
 
+##### Published-package attestation: offline prototype only
+
+`require_sbom_attestation` defaults to `false`. False retains the existing
+SBOM generation, package checks, attachments, release behavior, and permission
+requirements. **True is unsupported:** every phase rejects it before release
+selection, reservation, checkout, or publication. No Trellis version is
+qualified, and no production receipt flag or signing route is implemented.
+Do not enable it or add caller signing permissions.
+
+The dormant `Verify published Hex package checksums` step remains gated by
+literal `false`. The shell harness exercises its actual inline verifier using
+offline metadata and nested tar fixtures. It hashes the exact registry download,
+not the CI export; verifies Hex identity, docs, checksum, and original SBOM bytes;
+and rejects ambiguous, nonregular, oversized, or truncated archive contents.
+Its inclusive caps are 1 MiB metadata, 16 MiB package and original/embedded SBOM,
+and 128 MiB fully decompressed contents. Reads have three attempts per object,
+two seconds between attempts, a ten-second connection timeout, and a thirty-second
+total request timeout. No files are extracted into the checkout.
+
+`tests/fixtures/trellis_sbom_prototype.js` is a **fixture-only state machine**,
+not reusable workflow implementation. `tests/trellis_sbom_prototype_test.js`
+uses in-memory fake registry, artifact, publisher, and signing adapters. Its
+provisional native envelope binds package/version/outcome to repository, merge,
+run, and an invocation nonce, with confirmed acceptance and docs evidence.
+Missing, skipped, no-op, or unknown outcomes cannot authorize signing or another
+native attempt. Recovery before a first write additionally assumes trustworthy
+negative job-history evidence (`writerNeverStarted`), not a missing receipt or
+an absent registry version. No production source for that evidence is settled.
+
+The simulation retains original JSON bytes, immutable artifact IDs, file-set
+digests, original-run identity, approved caller/coordinator/signer revisions,
+and chained intent/publication/registry/attestation/completion receipts. Its
+file-set digest is **not** GitHub's artifact ZIP digest. It models interruption
+and repeated recovery, signature/source/subject/predicate rejection, artifact
+loss, conflicting tags, and asset reconciliation without overwrite. Existing
+manifest/lock/scopes/export qualification remains in the live workflow; the
+simulation assumes that prerequisite rather than replacing it.
+
+The signer design is a non-live JavaScript fixture: no product checkout or
+registry/App credentials, only digest-checked evidence and original SBOM bytes.
+It models `actions/attest` at
+`1e69f48acb82d1966a394da916b4c1698aa569d6`, explicit Hex subject and original
+SBOM paths, and no OCI upload/storage record. A simulated verified CycloneDX
+statement must match the Hex digest, original JSON predicate, signer revision,
+repository, caller/coordinator revisions, and approved merge. CI provenance
+or an attestation of the SBOM file itself is insufficient. **The fake verifier
+does not verify real signatures or establish a real cross-job isolation boundary.**
+No elevated-permission job has been added to the reusable workflow.
+
+Production remains blocked on a released, qualified native receipt/retrieval
+contract ([tylerbutler/trellis#228](https://github.com/tylerbutler/trellis/issues/228)),
+trustworthy negative execution evidence, immutable artifact/run API validation,
+and permission-compatible signer/finalizer integration. Real certificate/source
+verification, issuance, artifact ZIP handling, action/job permission ceilings,
+and original-run recovery require separately authorized hosted qualification.
+These tests do not establish production readiness or authorize activation.
+
 The App needs Contents, Pull requests, and Commit statuses read/write on this
 repository. Preparation uses its installation token to trigger ordinary CI.
 Pending-branch checks use the same token for private git fetches without
