@@ -468,7 +468,6 @@ Pass `required_jobs` as a JSON array of prerequisite job IDs and
 `qualification_results` as `toJSON(needs)`; a required outcome other than
 `success` stops preflight. Pass `hex_api_key`, `app_id`, and `app_private_key`
 as workflow secrets, plus `publication_token` if needed for Git/Release writes.
-Do not pass `require_sbom_attestation: true` to the legacy workflow.
 
 The opt-in caller must grant this permission ceiling:
 
@@ -569,13 +568,11 @@ helper and extracted workflow guards with controlled transports; they do not
 establish hosted OIDC issuance, permission-ceiling compatibility, or a successful
 live release. Consumer adoption and hosted qualification remain separate steps.
 
-##### Legacy gate and historical offline prototype
+##### Historical verifier and offline prototype
 
-`require_sbom_attestation` defaults to `false`. False retains the existing
-SBOM generation, package checks, attachments, release behavior, and permission
-requirements in `trellis-release.yml`. **True remains unsupported there:**
-every phase rejects it before release selection, reservation, checkout, or
-publication. Use the separate opt-in workflow above for production implementation.
+`trellis-release.yml` retains its existing SBOM generation, package checks,
+attachments, release behavior, and permission requirements. Use the separate
+opt-in workflow above for published-package attestation.
 
 The dormant `Verify published Hex package checksums` step remains gated by
 literal `false`. The shell harness exercises its actual inline verifier using
