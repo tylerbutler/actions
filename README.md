@@ -258,7 +258,7 @@ permissions:
   attestations: write
 jobs:
   release:
-    uses: tylerbutler/actions/.github/workflows/trellis-release.yml@9ca871f039bbd1a026fe8abf031d8a812b731f83 # ratchet:tylerbutler/actions/.github/workflows/trellis-release.yml@main
+    uses: tylerbutler/actions/.github/workflows/trellis-release.yml@e997b4b39e1b63f6e8522970593ffe13913fe301 # ratchet:tylerbutler/actions/.github/workflows/trellis-release.yml@main
     with:
       trellis_version: '1.3.0'
       release_mode: mixed
