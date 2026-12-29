@@ -104,6 +104,8 @@ jobs:
           - action: setup-gleam
             os: macos-latest
         include:
+          - action: setup-rust
+            os: windows-latest
           - action: install-tools
             os: ubuntu-latest
           - action: run-gleam-workspace

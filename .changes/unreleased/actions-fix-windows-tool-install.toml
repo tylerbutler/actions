@@ -1,0 +1,3 @@
+package = "actions"
+kind = "Fixed"
+body = "Fix tool installation on Windows runners that do not have `unzip`."
