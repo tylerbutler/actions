@@ -241,14 +241,14 @@ jobs:
       - name: Read workspace
         if: inputs.workspace-file != ''
         id: workspace
-        uses: tylerbutler/actions/read-gleam-workspace@9d2a7c45ab9c7e04a3ac35445f187840f126ac47 # ratchet:tylerbutler/actions/read-gleam-workspace@main
+        uses: tylerbutler/actions/read-gleam-workspace@e00761127303f57a7d427f0a4a87b5a1618025ed # ratchet:tylerbutler/actions/read-gleam-workspace@main
         with:
           working-directory: ${{ inputs.working-directory }}
           workspace-file: ${{ inputs.workspace-file }}
 
       - name: Check changie entries
         id: check
-        uses: tylerbutler/actions/changie-check@9d2a7c45ab9c7e04a3ac35445f187840f126ac47 # ratchet:tylerbutler/actions/changie-check@main
+        uses: tylerbutler/actions/changie-check@e00761127303f57a7d427f0a4a87b5a1618025ed # ratchet:tylerbutler/actions/changie-check@main
         with:
           changie-version: ${{ inputs.changie-version }}
           working-directory: ${{ inputs.working-directory }}
@@ -326,7 +326,7 @@ jobs:
       - name: Generate app token
         if: env.HAS_APP_SECRETS == 'true'
         id: app-token
-        uses: actions/create-github-app-token@64ab729a6294000f5aa4a4bc0b73d1f32bc45510 # ratchet:actions/create-github-app-token@v3
+        uses: actions/create-github-app-token@acaece7d8da19e4b5d04e168913c70a76932682e # ratchet:actions/create-github-app-token@v3
         with:
           app-id: ${{ secrets.app-id }}
           private-key: ${{ secrets.app-private-key }}
@@ -338,14 +338,14 @@ jobs:
       - name: Read workspace
         if: inputs.workspace-file != ''
         id: workspace
-        uses: tylerbutler/actions/read-gleam-workspace@9d2a7c45ab9c7e04a3ac35445f187840f126ac47 # ratchet:tylerbutler/actions/read-gleam-workspace@main
+        uses: tylerbutler/actions/read-gleam-workspace@e00761127303f57a7d427f0a4a87b5a1618025ed # ratchet:tylerbutler/actions/read-gleam-workspace@main
         with:
           working-directory: ${{ inputs.working-directory }}
           workspace-file: ${{ inputs.workspace-file }}
 
       - name: Create release pull request
         id: release-pr
-        uses: tylerbutler/actions/changie-release@9d2a7c45ab9c7e04a3ac35445f187840f126ac47 # ratchet:tylerbutler/actions/changie-release@main
+        uses: tylerbutler/actions/changie-release@e00761127303f57a7d427f0a4a87b5a1618025ed # ratchet:tylerbutler/actions/changie-release@main
         with:
           version: ${{ inputs.version }}
           projects: ${{ steps.workspace.outputs.projects || inputs.projects }}
@@ -391,7 +391,7 @@ jobs:
       - name: Generate app token
         if: env.HAS_APP_SECRETS == 'true'
         id: app-token
-        uses: actions/create-github-app-token@64ab729a6294000f5aa4a4bc0b73d1f32bc45510 # ratchet:actions/create-github-app-token@v3
+        uses: actions/create-github-app-token@acaece7d8da19e4b5d04e168913c70a76932682e # ratchet:actions/create-github-app-token@v3
         with:
           app-id: ${{ secrets.app-id }}
           private-key: ${{ secrets.app-private-key }}
@@ -403,14 +403,14 @@ jobs:
       - name: Read workspace
         if: inputs.workspace-file != ''
         id: workspace
-        uses: tylerbutler/actions/read-gleam-workspace@9d2a7c45ab9c7e04a3ac35445f187840f126ac47 # ratchet:tylerbutler/actions/read-gleam-workspace@main
+        uses: tylerbutler/actions/read-gleam-workspace@e00761127303f57a7d427f0a4a87b5a1618025ed # ratchet:tylerbutler/actions/read-gleam-workspace@main
         with:
           working-directory: ${{ inputs.working-directory }}
           workspace-file: ${{ inputs.workspace-file }}
 
       - name: Auto-tag release
         id: auto-tag
-        uses: tylerbutler/actions/changie-auto-tag@9d2a7c45ab9c7e04a3ac35445f187840f126ac47 # ratchet:tylerbutler/actions/changie-auto-tag@main
+        uses: tylerbutler/actions/changie-auto-tag@e00761127303f57a7d427f0a4a87b5a1618025ed # ratchet:tylerbutler/actions/changie-auto-tag@main
         with:
           changie-version: ${{ inputs.changie-version }}
           working-directory: ${{ inputs.working-directory }}
@@ -456,7 +456,7 @@ jobs:
       - name: Read workspace
         if: inputs.workspace-file != ''
         id: workspace
-        uses: tylerbutler/actions/read-gleam-workspace@9d2a7c45ab9c7e04a3ac35445f187840f126ac47 # ratchet:tylerbutler/actions/read-gleam-workspace@main
+        uses: tylerbutler/actions/read-gleam-workspace@e00761127303f57a7d427f0a4a87b5a1618025ed # ratchet:tylerbutler/actions/read-gleam-workspace@main
         with:
           working-directory: ${{ inputs.working-directory }}
           workspace-file: ${{ inputs.workspace-file }}
@@ -479,7 +479,7 @@ jobs:
 
       - name: Publish to Hex
         id: publish
-        uses: tylerbutler/actions/gleam-publish@9d2a7c45ab9c7e04a3ac35445f187840f126ac47 # ratchet:tylerbutler/actions/gleam-publish@main
+        uses: tylerbutler/actions/gleam-publish@e00761127303f57a7d427f0a4a87b5a1618025ed # ratchet:tylerbutler/actions/gleam-publish@main
         with:
           packages: ${{ steps.packages.outputs.packages }}
           working-directory: ${{ inputs.working-directory }}
@@ -526,7 +526,7 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # ratchet:actions/checkout@v7
 
       - name: Publish Homebrew formula
-        uses: tylerbutler/actions/publish-homebrew-formula@9d2a7c45ab9c7e04a3ac35445f187840f126ac47 # ratchet:tylerbutler/actions/publish-homebrew-formula@main
+        uses: tylerbutler/actions/publish-homebrew-formula@e00761127303f57a7d427f0a4a87b5a1618025ed # ratchet:tylerbutler/actions/publish-homebrew-formula@main
         with:
           app-id: ${{ secrets.homebrew-app-id }}
           private-key: ${{ secrets.homebrew-app-private-key }}

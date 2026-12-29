@@ -89,7 +89,7 @@ jobs:
       - name: Generate app token
         if: env.HAS_APP_SECRETS == 'true'
         id: app-token
-        uses: actions/create-github-app-token@64ab729a6294000f5aa4a4bc0b73d1f32bc45510 # ratchet:actions/create-github-app-token@v3
+        uses: actions/create-github-app-token@acaece7d8da19e4b5d04e168913c70a76932682e # ratchet:actions/create-github-app-token@v3
         with:
           app-id: ${{ secrets.app-id }}
           private-key: ${{ secrets.app-private-key }}
@@ -101,12 +101,12 @@ jobs:
       - name: Read workspace
         if: inputs.workspace-file != ''
         id: workspace
-        uses: tylerbutler/actions/read-gleam-workspace@9d2a7c45ab9c7e04a3ac35445f187840f126ac47 # ratchet:tylerbutler/actions/read-gleam-workspace@main
+        uses: tylerbutler/actions/read-gleam-workspace@e00761127303f57a7d427f0a4a87b5a1618025ed # ratchet:tylerbutler/actions/read-gleam-workspace@main
         with:
           working-directory: ${{ inputs.working-directory }}
           workspace-file: ${{ inputs.workspace-file }}
 
-      - uses: tylerbutler/actions/changie-auto-tag@9d2a7c45ab9c7e04a3ac35445f187840f126ac47 # ratchet:tylerbutler/actions/changie-auto-tag@main
+      - uses: tylerbutler/actions/changie-auto-tag@e00761127303f57a7d427f0a4a87b5a1618025ed # ratchet:tylerbutler/actions/changie-auto-tag@main
         id: auto-tag
         with:
           changie-version: ${{ inputs.changie-version }}
