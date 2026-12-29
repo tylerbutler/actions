@@ -2008,7 +2008,9 @@ publish-jobs = ["./publish-homebrew-tap"]
 2. Install the app on both the source repo (doing the release) and the tap repo.
 3. Store the app ID and a generated private key as repo secrets (`HOMEBREW_TAP_APP_ID`, `HOMEBREW_TAP_APP_PRIVATE_KEY`) in the source repo.
 
-The installation token is minted per-run and expires in one hour — no rotation needed.
+The installation token is minted per-run and expires in one hour — no rotation needed. It is limited to the tap repo and to `contents: write`, even if the App has more permissions.
+
+If the tap already contains the same formula version, the action succeeds without a commit, so you can rerun the job safely.
 
 ## Versioning
 

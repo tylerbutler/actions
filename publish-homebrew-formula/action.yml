@@ -56,6 +56,8 @@ runs:
         private-key: ${{ inputs.private-key }}
         owner: ${{ steps.tap.outputs.owner }}
         repositories: ${{ steps.tap.outputs.repo }}
+        # Request only the access that the push needs, not every App permission.
+        permission-contents: write
 
     - name: Checkout tap
       uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # ratchet:actions/checkout@v7
@@ -90,6 +92,7 @@ runs:
         fi
 
         committed=0
+        unchanged=0
         for release in $(echo "$PLAN" | jq --compact-output '.releases[] | select([.artifacts[] | endswith(".rb")] | any)'); do
           filename=$(echo "$release" | jq --raw-output '.artifacts[] | select(endswith(".rb"))')
           name=$(echo "$filename" | sed 's/\.rb$//')
@@ -102,12 +105,25 @@ runs:
           fi
 
           git add "Formula/${filename}"
+          if git diff --cached --quiet -- "Formula/${filename}"; then
+            # A rerun finds the same formula in the tap. An older version means
+            # that the new formula was not downloaded.
+            if ! grep -qE "^ *version \"${version//./\\.}\"" "Formula/${filename}"; then
+              echo "::error::Formula/${filename} is unchanged but is not version ${version}. Check the formula artifact download." >&2
+              exit 1
+            fi
+            echo "Formula/${filename} ${version} is already up to date."
+            unchanged=$((unchanged + 1))
+            continue
+          fi
           git commit -m "${name} ${version}"
           committed=$((committed + 1))
         done
 
         if [[ "$committed" -gt 0 ]]; then
           git push
+        elif [[ "$unchanged" -gt 0 ]]; then
+          echo "The tap is already up to date."
         else
           echo "No .rb formula artifacts found in plan — nothing to publish."
         fi
@@ -117,6 +133,8 @@ runs:
           echo
           if [[ "$committed" -gt 0 ]]; then
             echo "Pushed ${committed} formula update(s) to the tap."
+          elif [[ "$unchanged" -gt 0 ]]; then
+            echo "The tap is already up to date."
           else
             echo "No .rb formula artifacts found; nothing to publish."
           fi

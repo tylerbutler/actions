@@ -1,0 +1,3 @@
+package = "actions"
+kind = "Fixed"
+body = "Limit the `publish-homebrew-formula` App token to `contents: write` on the tap, and let a rerun succeed when the tap already has the formula."
