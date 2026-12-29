@@ -1,0 +1,3 @@
+package = "actions"
+kind = "Changed"
+body = "Refresh pinned action references in reusable workflows, including current action revisions and artifact actions."

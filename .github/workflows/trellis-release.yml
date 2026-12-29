@@ -323,7 +323,7 @@ jobs:
 
       - name: Install publication trellis
         if: steps.select.outputs.publish_sha != '' && (inputs.phase == 'all' || inputs.phase == 'publish')
-        uses: tylerbutler/actions/setup-trellis@9d2a7c45ab9c7e04a3ac35445f187840f126ac47 # ratchet:tylerbutler/actions/setup-trellis@main
+        uses: tylerbutler/actions/setup-trellis@e00761127303f57a7d427f0a4a87b5a1618025ed # ratchet:tylerbutler/actions/setup-trellis@main
         with:
           version: ${{ inputs.trellis_version }}
 
@@ -352,7 +352,7 @@ jobs:
       - name: Download qualified package artifact
         id: download_artifact
         if: steps.select.outputs.publish_sha != '' && inputs.package_artifact != ''
-        uses: actions/download-artifact@018cc2cf5baa6db3ef3c5f8a56943fffe632ef53 # ratchet:actions/download-artifact@v6
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # ratchet:actions/download-artifact@v8
         with:
           name: ${{ inputs.package_artifact }}
           path: ${{ runner.temp }}/trellis-qualified-package
@@ -458,7 +458,7 @@ jobs:
 
       - name: Setup Hex runtime
         if: steps.select.outputs.publish_sha != '' && inputs.release_mode != 'git_only'
-        uses: tylerbutler/actions/setup-gleam@9d2a7c45ab9c7e04a3ac35445f187840f126ac47 # ratchet:tylerbutler/actions/setup-gleam@main
+        uses: tylerbutler/actions/setup-gleam@e00761127303f57a7d427f0a4a87b5a1618025ed # ratchet:tylerbutler/actions/setup-gleam@main
         with:
           version-file: ''
           gleam-version: ${{ inputs.gleam_version }}
@@ -646,7 +646,7 @@ jobs:
       - name: Transfer original SBOM
         id: sbom_artifact
         if: steps.select.outputs.publish_sha != '' && inputs.sbom_package != ''
-        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # ratchet:actions/upload-artifact@v4
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # ratchet:actions/upload-artifact@v7
         with:
           name: trellis-sbom-${{ steps.select.outputs.publish_sha }}-${{ github.run_attempt }}
           path: ${{ steps.generate_sbom.outputs.snapshot }}
@@ -663,7 +663,7 @@ jobs:
       attestations: write
     steps:
       - name: Download original SBOM
-        uses: actions/download-artifact@018cc2cf5baa6db3ef3c5f8a56943fffe632ef53 # ratchet:actions/download-artifact@v6
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # ratchet:actions/download-artifact@v8
         with:
           artifact-ids: ${{ needs.release.outputs.sbom_artifact }}
           path: ${{ runner.temp }}/trellis-sbom
@@ -728,7 +728,7 @@ jobs:
           persist-credentials: false
       - name: Install tag trellis
         if: needs.release.result == 'success' && (inputs.sbom_package == '' || needs.attest.result == 'success') && needs.release.outputs.publish_sha != ''
-        uses: tylerbutler/actions/setup-trellis@9d2a7c45ab9c7e04a3ac35445f187840f126ac47 # ratchet:tylerbutler/actions/setup-trellis@main
+        uses: tylerbutler/actions/setup-trellis@e00761127303f57a7d427f0a4a87b5a1618025ed # ratchet:tylerbutler/actions/setup-trellis@main
         with:
           version: ${{ inputs.trellis_version }}
       - name: Authenticate tag reconciliation
@@ -777,7 +777,7 @@ jobs:
 
       - name: Download release SBOM
         if: steps.tag.outcome == 'success' && inputs.sbom_package != ''
-        uses: actions/download-artifact@018cc2cf5baa6db3ef3c5f8a56943fffe632ef53 # ratchet:actions/download-artifact@v6
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # ratchet:actions/download-artifact@v8
         with:
           artifact-ids: ${{ needs.release.outputs.sbom_artifact }}
           path: ${{ runner.temp }}/trellis-sbom
@@ -897,7 +897,7 @@ jobs:
     steps:
       - name: Create preparation App token
         id: app
-        uses: actions/create-github-app-token@64ab729a6294000f5aa4a4bc0b73d1f32bc45510 # ratchet:actions/create-github-app-token@v3
+        uses: actions/create-github-app-token@acaece7d8da19e4b5d04e168913c70a76932682e # ratchet:actions/create-github-app-token@v3
         with:
           app-id: ${{ secrets.app_id }}
           private-key: ${{ secrets.app_private_key }}
@@ -913,7 +913,7 @@ jobs:
           persist-credentials: false
 
       - name: Install preparation trellis
-        uses: tylerbutler/actions/setup-trellis@9d2a7c45ab9c7e04a3ac35445f187840f126ac47 # ratchet:tylerbutler/actions/setup-trellis@main
+        uses: tylerbutler/actions/setup-trellis@e00761127303f57a7d427f0a4a87b5a1618025ed # ratchet:tylerbutler/actions/setup-trellis@main
         with:
           version: ${{ inputs.trellis_version }}
 
