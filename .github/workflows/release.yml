@@ -248,7 +248,7 @@ jobs:
 
       - name: Check changie entries
         id: check
-        uses: tylerbutler/actions/changie-check@e00761127303f57a7d427f0a4a87b5a1618025ed # ratchet:tylerbutler/actions/changie-check@main
+        uses: tylerbutler/actions/changie-check@a083de136dd121b00464e64e0ae745ed87ae9289 # ratchet:tylerbutler/actions/changie-check@main
         with:
           changie-version: ${{ inputs.changie-version }}
           working-directory: ${{ inputs.working-directory }}
@@ -257,38 +257,12 @@ jobs:
           projects: ${{ steps.workspace.outputs.projects || inputs.projects }}
           require-for-types: ${{ inputs.require-for-types }}
 
-      - name: Build changie comment
-        id: comment
-        if: steps.check.outputs.has-entries == 'true' || steps.check.outputs.needs-entry == 'true'
-        shell: bash
-        env:
-          HAS_ENTRIES: ${{ steps.check.outputs.has-entries }}
-          PREVIEW: ${{ steps.check.outputs.preview }}
-          NEEDS_ENTRY: ${{ steps.check.outputs.needs-entry }}
-          COMMIT_TYPES_FOUND: ${{ steps.check.outputs.commit-types-found }}
-        run: |
-          set -euo pipefail
-
-          if [[ "$HAS_ENTRIES" == "true" ]]; then
-            message="$PREVIEW"
-          elif [[ "$NEEDS_ENTRY" == "true" ]]; then
-            message="This PR appears to need a changelog entry. Commit types found: ${COMMIT_TYPES_FOUND:-unknown}."
-          else
-            message=""
-          fi
-
-          {
-            echo "message<<EOF_MESSAGE"
-            echo "$message"
-            echo "EOF_MESSAGE"
-          } >> "$GITHUB_OUTPUT"
-
       - name: Comment on PR
-        if: steps.comment.outputs.message != ''
+        if: steps.check.outputs.has-entries == 'true' || steps.check.outputs.needs-entry == 'true'
         uses: marocchino/sticky-pull-request-comment@773744901bac0e8cbb5a0dc842800d45e9b2b405 # ratchet:marocchino/sticky-pull-request-comment@v2
         with:
           header: changie-check
-          message: ${{ steps.comment.outputs.message }}
+          message: ${{ steps.check.outputs.comment }}
 
       - name: Fail when changelog entry is required
         if: steps.check.outputs.needs-entry == 'true'

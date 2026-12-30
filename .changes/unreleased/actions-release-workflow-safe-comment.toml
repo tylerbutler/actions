@@ -1,0 +1,3 @@
+package = "actions"
+kind = "Fixed"
+body = "Neutralize HTML and mentions in the changelog preview that `release.yml` posts on pull requests."
