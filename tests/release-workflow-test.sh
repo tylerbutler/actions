@@ -36,6 +36,7 @@ required = [
     "create-release-pr:",
     "marocchino/sticky-pull-request-comment",
     "header: changie-check",
+    "message: ${{ steps.check.outputs.comment }}",
     "steps.check.outputs.needs-entry == 'true'",
     "post-batch-command: ${{ inputs.post-batch-command }}",
     "tag:",
@@ -75,7 +76,13 @@ if missing_pinned_actions:
         + "\n".join(missing_pinned_actions)
     )
 
-for forbidden in ["homebrew-formula-path", "publish-to: crates", "publish-to: npm"]:
+# changie-check neutralizes the PR-controlled preview. Do not post the raw output.
+for forbidden in [
+    "homebrew-formula-path",
+    "publish-to: crates",
+    "publish-to: npm",
+    "steps.check.outputs.preview",
+]:
     if forbidden in text:
         raise SystemExit(f"release workflow contains forbidden stale content: {forbidden}")
 PY
