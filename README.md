@@ -1313,6 +1313,7 @@ Check PRs for [changie](https://changie.dev/) changelog entries. Detects PR-adde
 | `preview` | Rendered markdown preview of PR-added entries |
 | `needs-entry` | Whether the PR should have a changelog entry but doesn't |
 | `commit-types-found` | Conventional commit types found in PR commits |
+| `comment` | Markdown PR comment with the result and preview. HTML and `@` mentions are neutralized |
 
 **Example (PR validation with sticky comments):**
 
@@ -1331,22 +1332,16 @@ jobs:
         with:
           base-sha: ${{ github.event.pull_request.base.sha }}
           head-sha: ${{ github.event.pull_request.head.sha }}
-      - name: Comment with changelog preview
-        if: steps.changelog.outputs.has-entries == 'true'
+      - name: Post or update changelog comment
+        # The token cannot write to pull requests from forks.
+        if: always() && github.event.pull_request.head.repo.full_name == github.repository
         uses: marocchino/sticky-pull-request-comment@v2
         with:
           header: changelog
-          message: |
-            ## Changelog Preview
-            ${{ steps.changelog.outputs.preview }}
-      - name: Warn about missing changelog
+          message: ${{ steps.changelog.outputs.comment || 'The changelog check failed before it completed.' }}
+      - name: Fail when a changelog entry is required
         if: steps.changelog.outputs.needs-entry == 'true'
-        uses: marocchino/sticky-pull-request-comment@v2
-        with:
-          header: changelog
-          message: |
-            ## Missing Changelog Entry
-            This PR has commits (`${{ steps.changelog.outputs.commit-types-found }}`) that typically require a changelog entry. Run `changie new` to add one.
+        run: exit 1
 ```
 
 ### read-gleam-workspace

@@ -4,6 +4,7 @@ Run:
     uv run --with pytest pytest changie-check/test_changie_check.py
 """
 
+import html
 import sys
 from pathlib import Path
 
@@ -13,6 +14,8 @@ sys.path.insert(0, str(Path(__file__).parent))
 
 import changie_check  # noqa: E402
 from changie_check import (  # noqa: E402
+    build_comment,
+    cmd_build_comment,
     cmd_check_required,
     cmd_detect_fragments,
     cmd_render_preview,
@@ -335,3 +338,87 @@ class TestCmdCheckRequired:
         cmd_check_required()
         result = _read_outputs(outputs)
         assert result["needs-entry"] == "false"
+
+
+# --- build_comment ---
+
+
+class TestBuildComment:
+    def test_entries_render_preview_as_markdown(self):
+        comment = build_comment(
+            has_entries=True,
+            needs_entry=False,
+            preview="## v1.2.0\n\n### Added\n\n- **New** thing (#12)\n",
+            commit_types="",
+        )
+        assert comment == (
+            "## Changelog check\n\n"
+            "This PR adds a changelog entry. Preview:\n\n"
+            "## v1.2.0\n\n### Added\n\n- **New** thing (#12)"
+        )
+
+    def test_missing_entry_names_commit_types(self):
+        comment = build_comment(
+            has_entries=False, needs_entry=True, preview="", commit_types="docs,feat"
+        )
+        assert "This PR needs a changelog entry." in comment
+        assert "`docs,feat`" in comment
+        assert "`changie new`" in comment
+
+    def test_no_entry_required(self):
+        comment = build_comment(
+            has_entries=False, needs_entry=False, preview="", commit_types="docs"
+        )
+        assert comment == "## Changelog check\n\nThis PR does not need a changelog entry."
+
+    @pytest.mark.parametrize(
+        "text",
+        ["@octocat", "&#64;octocat", "&#x40;octocat", "&commat;octocat"],
+    )
+    def test_preview_cannot_mention_users(self, text):
+        comment = build_comment(
+            has_entries=True, needs_entry=False, preview=text, commit_types=""
+        )
+        assert text not in comment
+        assert "@octocat" not in html.unescape(comment)
+
+    @pytest.mark.parametrize(
+        "text", ["<img src=x>", "</details>", "<!-- hidden -->"]
+    )
+    def test_preview_cannot_add_html(self, text):
+        comment = build_comment(
+            has_entries=True, needs_entry=False, preview=text, commit_types=""
+        )
+        assert text not in comment
+        assert "<\u200b" in comment
+
+    def test_generic_types_in_code_stay_readable(self):
+        comment = build_comment(
+            has_entries=True,
+            needs_entry=False,
+            preview="- Return `Vec<String>` & more",
+            commit_types="",
+        )
+        assert comment.replace("\u200b", "").endswith("- Return `Vec<String>` & more")
+
+
+class TestCmdBuildComment:
+    def test_writes_multiline_output(self, tmp_path, monkeypatch):
+        outputs = tmp_path / "outputs"
+        monkeypatch.setenv("GITHUB_OUTPUT", str(outputs))
+        monkeypatch.setenv("HAS_ENTRIES", "true")
+        monkeypatch.setenv("NEEDS_ENTRY", "")
+        monkeypatch.setenv("PREVIEW", "- one\n- two\n")
+        monkeypatch.setenv("COMMIT_TYPES_FOUND", "")
+        cmd_build_comment()
+        assert "- one\n- two" in _read_outputs(outputs)["comment"]
+
+    def test_missing_entry(self, tmp_path, monkeypatch):
+        outputs = tmp_path / "outputs"
+        monkeypatch.setenv("GITHUB_OUTPUT", str(outputs))
+        monkeypatch.setenv("HAS_ENTRIES", "false")
+        monkeypatch.setenv("NEEDS_ENTRY", "true")
+        monkeypatch.setenv("PREVIEW", "")
+        monkeypatch.setenv("COMMIT_TYPES_FOUND", "fix")
+        cmd_build_comment()
+        assert "This PR needs a changelog entry." in _read_outputs(outputs)["comment"]
