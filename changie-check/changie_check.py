@@ -5,6 +5,7 @@ Subcommands:
     detect-fragments  Find changie YAML fragments added in this PR.
     render-preview    Strip non-PR fragments + render `changie batch --dry-run`.
     check-required    Decide whether a PR needs a changelog entry from its commits.
+    build-comment     Write a PR comment that is safe to post.
 """
 
 from __future__ import annotations
@@ -66,6 +67,38 @@ def has_breaking_marker(log_text: str) -> bool:
 
 def needs_changelog_entry(types: set[str], required: list[str]) -> bool:
     return bool(types & set(required))
+
+
+_UNSAFE_MARKDOWN_RE = re.compile(r"[<@]|&(?=#|commat;)")
+
+
+def neutralize_markdown(text: str) -> str:
+    """Stop HTML and @mentions, but let other Markdown render.
+
+    PR authors control the text. A zero-width space breaks each construct.
+    Unlike HTML escapes, it also keeps code such as `Vec<String>` readable.
+    Character references are included because GitHub decodes them to `@`.
+    """
+    return _UNSAFE_MARKDOWN_RE.sub("\\g<0>\u200b", text)
+
+
+def build_comment(
+    *, has_entries: bool, needs_entry: bool, preview: str, commit_types: str
+) -> str:
+    if has_entries:
+        body = "This PR adds a changelog entry."
+        preview = neutralize_markdown(preview).strip()
+        if preview:
+            body += f" Preview:\n\n{preview}"
+    elif needs_entry:
+        body = (
+            "This PR needs a changelog entry. "
+            f"Commit types found: `{commit_types or 'unknown'}`. "
+            "Run `changie new` to add one."
+        )
+    else:
+        body = "This PR does not need a changelog entry."
+    return f"## Changelog check\n\n{body}"
 
 
 # ---------------------------------------------------------------------------
@@ -214,6 +247,18 @@ def cmd_check_required() -> None:
         write_output("needs-entry", "false")
 
 
+def cmd_build_comment() -> None:
+    write_output(
+        "comment",
+        build_comment(
+            has_entries=os.environ.get("HAS_ENTRIES") == "true",
+            needs_entry=os.environ.get("NEEDS_ENTRY") == "true",
+            preview=os.environ.get("PREVIEW", ""),
+            commit_types=os.environ.get("COMMIT_TYPES_FOUND", ""),
+        ),
+    )
+
+
 # ---------------------------------------------------------------------------
 # Entrypoint
 # ---------------------------------------------------------------------------
@@ -223,6 +268,7 @@ _HANDLERS = {
     "detect-fragments": cmd_detect_fragments,
     "render-preview": cmd_render_preview,
     "check-required": cmd_check_required,
+    "build-comment": cmd_build_comment,
 }
 
 

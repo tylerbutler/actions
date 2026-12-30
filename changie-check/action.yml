@@ -41,6 +41,9 @@ outputs:
   commit-types-found:
     description: 'Conventional commit types found in PR commits'
     value: ${{ steps.require.outputs.commit-types-found }}
+  comment:
+    description: 'Markdown PR comment with the result and preview. HTML and @mentions are neutralized.'
+    value: ${{ steps.comment.outputs.comment }}
 
 runs:
   using: composite
@@ -80,3 +83,13 @@ runs:
         REQUIRE_FOR_TYPES: ${{ inputs.require-for-types }}
         WORKING_DIRECTORY: ${{ inputs.working-directory }}
       run: python3 "$GITHUB_ACTION_PATH/changie_check.py" check-required
+
+    - name: Build PR comment
+      id: comment
+      shell: bash
+      env:
+        HAS_ENTRIES: ${{ steps.check.outputs.has-entries }}
+        NEEDS_ENTRY: ${{ steps.require.outputs.needs-entry }}
+        PREVIEW: ${{ steps.render.outputs.preview }}
+        COMMIT_TYPES_FOUND: ${{ steps.require.outputs.commit-types-found }}
+      run: python3 "$GITHUB_ACTION_PATH/changie_check.py" build-comment
